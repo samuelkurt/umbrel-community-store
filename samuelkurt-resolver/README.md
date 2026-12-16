@@ -53,25 +53,36 @@ and shows why (it checks port 53 itself: Unbound reports a busy port only in the
 
 ## Pages
 
-- **Overview**: running or not (with the reason when not), queries in 24 h, cache share, lookup time, DNSSEC
-  answers, blocked domains, a chart of the last 24 h (with a table view), clear cache, restart.
-- **Test a name**: any record type (A, AAAA, MX, TXT, PTR from an IP, …) with response code, DNSSEC flag, time and
-  "blocked". DNSSEC check: `nlnetlabs.nl` must be verified, `dnssec-failed.org` must fail.
-- **Blocklists**: off by default. Suggested lists: StevenBlack Unified, HaGeZi Light / Normal / Pro, or any URL
-  (hosts file, one domain per line, or `||domain^` rules). Always allow / always block. Blocked names get 0.0.0.0 / ::
-  or "does not exist". A blocked domain blocks its subdomains; an allowed one frees its subdomains. Daily update
-  with `If-None-Match`; at most 1,000,000 domains and 64 MB per list.
+- **Overview**: **Your DNS server**, the address to enter (big, with a copy button), plus the other addresses
+  (IPv6, Tailscale), the same address under the app name on every page, setup guides (router with FRITZ!Box hints,
+  Windows, macOS, iPhone/iPad, Android, Linux, Tailscale, browsers with "secure DNS"), and **Is this device using
+  it?**: the browser looks up a random name under `hr-check.home.arpa`; Unbound logs who asked (an `inform` zone), so
+  the panel can say yes or no and from which address the lookups arrive (the router's, when it forwards them).
+  Below: running or not (with the reason), queries, cache share, lookup time, DNSSEC, blocked domains, pause, a 24 h chart.
+- **Test a name**: any record type, response code, DNSSEC flag, time, and **which of your lists block or allow it**
+  (with the rule that matched, also a parent domain), with a button **Always allow this name** (goes into your own
+  list "Allowed from the panel"). DNSSEC check.
+- **Blocklists**: off by default.
+  - **Your own lists**: as many as you like, each a block list or an allow list, written in the panel or imported
+    from a file (one domain per line, `*.example.com`, hosts-file lines, `||domain^`; `#` comments are kept).
+  - **Lists from the internet**: suggested StevenBlack Unified and HaGeZi Light / Normal / Pro, or any URL, each as
+    block list or allow list. Daily update with `If-None-Match`, at most 1,000,000 domains and 64 MB per list.
+  - Each entry covers its subdomains; an allowed name frees its subdomains. Blocked names get 0.0.0.0 / :: or
+    "does not exist".
+  - **Pause** for 5 min to 4 h (it switches itself back on), and **devices that skip blocking** (addresses or
+    networks; done with Unbound tags, the devices still use the resolver for everything else).
 - **Local names**: `nas.home.arpa → 192.168.1.20` (with reverse lookup), and forwarding of the router's own domain
   (`fritz.box`, `lan`) to the router.
-- **Settings**: listening addresses (automatic or picked), allowed networks, IPv6 (automatic = on when the Umbrel has
-  a public IPv6 address), cache size, prefetch, serve-expired, DNS rebinding protection with exceptions
-  (`plex.direct`), query log (off by default), reset.
-- **Log**: Unbound's log and, with the query log on, which device asked for which name.
+- **Activity** (with the query log on): queries and blocked ones in the log, most asked, most blocked, devices (named
+  by reverse lookup), recent queries with a "blocked" mark, and Unbound's own log.
+- **Settings**: listening addresses, allowed networks, IPv6, cache size, prefetch, serve-expired, DNS rebinding
+  protection with exceptions (`plex.direct`), query log (off by default), **backup and restore** (one JSON file with
+  every setting and your own lists), reset.
 
 ## Data folder
 
 `data/settings.json` (settings), `data/stats.json` (24 h of counts), `data/blocklists/*.txt` (downloaded lists, one
-domain per line), `data/unbound/` (config the panel writes), `data/unbound-good/` (the last config Unbound accepted),
+domain per line), `data/custom/*.txt` (your own lists, as you wrote them), `data/unbound/` (config the panel writes), `data/unbound-good/` (the last config Unbound accepted),
 `data/log/unbound.log` (rotated at 8 MB), `data/run/control.sock`.
 
 ## Development
@@ -98,7 +109,14 @@ Verified (real, not mocked), with Unbound 1.26.3 from Homebrew on macOS and the 
 - Port 53 held by another program: the panel names it; Unbound recovers on its own when the port is free.
 - A config Unbound refuses: the panel restores the last working one (with a simulated Unbound; the real one was
   tested with an address that does not exist).
-- The panel in a browser: every page, no console errors; strict Content-Security-Policy.
+- The panel in a browser: every page, no console errors apart from the device check's own lookup; strict
+  Content-Security-Policy.
+- 0.2.0, also with the real Unbound: your own block and allow lists (domains, `*.`, hosts lines, `||domain^`), the
+  "blocked by" explanation, "always allow" (no duplicates), editing, deleting, backup and restore; allow lists only
+  add zones where needed; a device on the bypass list gets real answers while others are blocked (`define-tag`,
+  `access-control-tag`, `local-zone-tag`; `unbound-checkconf` accepts it with 91,597 tagged zones); pause and resume;
+  the device check finds the asking address in the log; Activity counts, top lists and names.
+  Not tried from another device: the Mac's firewall blocks incoming connections, so every query came from 127.0.0.1.
 
 Not verified (no Docker here): anything inside umbrelOS. In particular, that umbreld's gateway accepts
 `APP_HOST: 127.0.0.1` (its source says IP addresses are used as they are; not tried), the `klutchell/unbound` image

@@ -143,3 +143,37 @@ details.tbl table { margin-top: 8px; }
   .opt { flex-direction: column; align-items: stretch; }
   .opt .ctl { width: auto; text-align: left; }
 }
+
+/* your DNS server */
+.sideip { font-size: 12px; color: var(--muted); padding: 0 10px 14px; margin-top: -8px; }
+.sideip code { color: var(--fg); font-size: 13px; user-select: all; }
+.dnsrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 6px 0; }
+.dnsrow code { background: var(--bg); border: 1px solid var(--line); padding: 4px 10px; border-radius: 8px; user-select: all; font-size: 15px; }
+.dnsrow.big code { font-size: 26px; font-weight: 650; padding: 6px 14px; }
+details.guide { border-top: 1px solid var(--line); padding: 8px 0; }
+details.guide:first-of-type { margin-top: 12px; }
+details.guide summary { cursor: pointer; font-weight: 600; }
+details.guide[open] summary { margin-bottom: 6px; }
+details.guide p { margin: 6px 0; }
+.ok-text { color: var(--ok); }
+.err-text { color: var(--danger); }
+.offscreen { position: fixed; left: -9999px; top: 0; }
+.spaced-s { margin-top: 8px; }
+.notice ul { margin: 4px 0 6px; padding-left: 20px; }
+.notice.row { display: flex; }
+
+/* list editor */
+.editor { background: var(--panel2); }
+.editor .row { margin-bottom: 10px; }
+.editor .row:last-child { margin: 10px 0 0; }
+textarea.tall { min-height: 260px; }
+select.kind { width: auto; padding: 4px 8px; }
+.btnlike { display: inline-block; cursor: pointer; border: 1px solid var(--line); background: var(--panel2); color: var(--fg); padding: 8px 14px; border-radius: 8px; }
+.btnlike.small { padding: 4px 9px; font-size: 13px; }
+.btnlike:hover { filter: brightness(1.12); }
+.btnlike input[type=file] { display: none; }
+#add select { width: auto; }
+.kv select { width: auto; padding: 4px 8px; font-size: 13px; }
+/* selects inside a row of controls keep their natural width */
+.row > select, .row select { width: auto; }
+.row > input[type=text].grow, .row > input[type=url].grow { width: auto; }

@@ -4,7 +4,7 @@ name: Home Resolver
 tagline: Your own recursive DNS resolver, with DNSSEC and optional blocklists
 icon: https://raw.githubusercontent.com/samuelkurt/umbrel-community-store/main/samuelkurt-resolver/icon.svg
 category: networking
-version: "0.1.0"
+version: "0.2.0"
 port: 3990
 description: >-
   Runs Unbound on your Umbrel as a recursive DNS resolver for your whole
@@ -14,11 +14,14 @@ description: >-
   in a cache.
 
 
-  The panel shows whether the resolver runs, how many queries it answered and
-  how many came from the cache, and lets you test a name, add local names for
-  devices at home (nas.home.arpa), forward the router's own domain to the
-  router, choose which networks may use it, and turn on blocklists (StevenBlack,
-  HaGeZi or your own) to block ads, trackers and malware.
+  The panel shows the address to enter as DNS server, with setup guides for
+  routers and devices and a check whether the device you are on uses it. It
+  shows how many queries were answered and how many came from the cache, lets
+  you test a name, add local names for devices at home (nas.home.arpa), forward
+  the router's own domain to the router, and choose which networks may use it.
+  Blocklists (StevenBlack, HaGeZi, any URL, or your own block and allow lists)
+  block ads, trackers and malware; pause them, or let single devices skip them.
+  An Activity page shows which device asked for which name.
 
 
   Setup: enter the Umbrel's address as the only DNS server in your router.
@@ -31,8 +34,11 @@ repo: https://github.com/samuelkurt/umbrel-community-store
 support: https://github.com/samuelkurt/umbrel-community-store/issues
 gallery: []
 releaseNotes: >-
-  0.1.0: first release. Unbound 1.26.3, recursive with DNSSEC; panel with overview, test lookups, DNSSEC check,
-  blocklists, local names, router domain forwarding, allowed networks, cache settings and log.
+  0.2.0: your own lists (block or allow, written in the panel or imported from a file), allow lists from the internet,
+  "Your DNS server" with the addresses to use, copy buttons, setup guides (router, Windows, macOS, iPhone, Android, Linux,
+  Tailscale) and a check whether the device you are on uses the resolver; "why is this blocked" with one-click allow;
+  pause blocking; devices that skip blocking; an Activity page (top names, blocked, devices with names); backup and
+  restore. 0.1.0: first release.
 dependencies: []
 path: ""
 defaultUsername: ""

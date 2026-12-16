@@ -8,6 +8,7 @@ const netinfo = require('../lib/netinfo');
 const bl = require('../lib/blocklists');
 const { parseStats, parseStatus } = require('../lib/control');
 const { Stats, BUCKET_MS } = require('../lib/stats');
+const activity = require('../lib/activity');
 
 const IFACES = {
   lo: [{ address: '127.0.0.1', family: 'IPv4', internal: true, cidr: '127.0.0.1/8' }, { address: '::1', family: 'IPv6', internal: true }],
@@ -46,7 +47,12 @@ test('settings: strict mode rejects anything that could break the config, loose 
   const withList = normalise({ blocking: { lists: [{ url: 'https://example.com/list.txt' }] } });
   assert.match(withList.blocking.lists[0].id, /^[a-f0-9]{12}$/);
   assert.equal(withList.blocking.lists[0].name, 'example.com');
-  assert.deepEqual(normalise({ blocking: { allow: '*.Example.com\n# comment\n\nads.example.org' } }).blocking.allow, ['example.com', 'ads.example.org']);
+  const b = normalise({ allow: '192.168.0.0/16', blocking: { bypass: '192.168.1.40\n10.0.0.5\n# note', custom: [{ id: 'c0123456789a', name: ' Mine ', kind: 'allow' }, { id: 'bad', name: 'x' }], lists: [{ url: 'https://e.com/a', kind: 'allow' }, { url: 'https://e.com/b', kind: 'weird' }] } }).blocking;
+  assert.deepEqual(b.bypass, ['192.168.1.40/32'], 'a bypass address outside the allowed networks is dropped');
+  assert.deepEqual(b.custom.map((c) => [c.id, c.name, c.kind]), [['c0123456789a', 'Mine', 'allow']]);
+  assert.deepEqual(b.lists.map((l) => l.kind), ['allow', 'block']);
+  assert.throws(() => normalise({ blocking: { bypass: '8.8.8.8' } }, { strict: true }), /not in the allowed networks/);
+  assert.throws(() => normalise({ blocking: { custom: [{ id: 'c0123456789a', name: '' }] } }, { strict: true }), /name/);
 });
 
 test('network detection skips container plumbing and link-local addresses', () => {
@@ -100,15 +106,38 @@ test('blocklists: hosts files, domain lists and AdBlock rules', () => {
 });
 
 test('blocklists: merging drops covered subdomains and allowed names', () => {
-  const c = bl.compile([['ads.example.com', 'a.ads.example.com', 'x.y.ads.example.com', 'good.example.com'], ['tracker.net', 'ok.tracker.net', 'www.allowed.org']], ['good.example.com', 'tracker.net', 'allowed.org']);
+  const c = bl.compile([['ads.example.com', 'a.ads.example.com', 'x.y.ads.example.com', 'good.example.com'], ['tracker.net', 'ok.tracker.net', 'www.allowed.org']],
+    [['good.example.com', 'tracker.net', 'allowed.org', 'fine.ads.example.com', 'unrelated.org', 'deep.fine.ads.example.com']]);
   // allowed names take their subdomains with them; covered subdomains go
   assert.deepEqual(c.domains, ['ads.example.com']);
   assert.equal(c.total, 7);
-  const text = blocklistConf(c.domains, ['good.example.com'], 'null');
+  // only allowed names below a blocked zone need a zone of their own, and not when an allowed parent covers them
+  assert.deepEqual(c.allowZones, ['fine.ads.example.com']);
+  const text = blocklistConf(c.domains, c.allowZones, 'null');
   assert.match(text, /^server:$/m);
   assert.match(text, /local-zone: "ads\.example\.com\." always_null/);
-  assert.match(text, /local-zone: "good\.example\.com\." transparent/);
+  assert.match(text, /local-zone: "fine\.ads\.example\.com\." transparent/);
+  assert.ok(!/local-zone-tag/.test(text));
   assert.match(blocklistConf(['a.com'], [], 'nxdomain'), /always_nxdomain/);
+  assert.match(blocklistConf(['a.com'], [], 'null', { tag: 'blocking' }), /local-zone-tag: "a\.com\." "blocking"/);
+});
+
+test('server config: devices that skip blocking get an untagged rule; pause and the device check', () => {
+  const s = normalise({ blocking: { enabled: true, bypass: '192.168.1.40\n192.168.0.0/16' } });
+  const c = serverConf(s, netinfo.detect(NO_V6));
+  assert.equal(c.tagged, true);
+  assert.match(c.text, /define-tag: "blocking"/);
+  assert.match(c.text, /access-control-tag: 10\.0\.0\.0\/8 "blocking"/);
+  assert.match(c.text, /access-control-tag: 127\.0\.0\.0\/8 "blocking"/);
+  assert.ok(!/access-control-tag: 192\.168\.0\.0\/16/.test(c.text), 'a bypassed network that is also an allowed one is not tagged');
+  assert.match(c.text, /access-control: 192\.168\.1\.40\/32 allow/);
+  assert.equal((c.text.match(/access-control: 192\.168\.0\.0\/16 allow/g) || []).length, 1);
+  assert.match(c.text, /local-zone: "hr-check\.home\.arpa\." inform_redirect/);
+  // paused or off: no tags
+  const p = serverConf(normalise({ blocking: { enabled: true, bypass: '192.168.1.40', pausedUntil: new Date(Date.now() + 60000).toISOString() } }), netinfo.detect(NO_V6));
+  assert.equal(p.tagged, false);
+  assert.ok(!/define-tag/.test(p.text));
+  assert.match(serverConf(normalise({ queryLog: true }), netinfo.detect(NO_V6)).text, /log-local-actions: yes/);
 });
 
 test('blocklists: download honours size limit, 304 and errors', async () => {
@@ -145,4 +174,25 @@ test('stats: buckets, counter resets, 24 h window', () => {
   assert.equal(st.series(t0).length, 288);
   st.add({ 'total.num.queries': 6, 'total.num.cachehits': 1 }, t0 + 25 * 3600 * 1000);
   assert.ok(st.buckets.every((b) => b.t > t0 + 25 * 3600 * 1000 - 288 * BUCKET_MS));
+});
+
+test('activity: queries, blocked answers, device check', () => {
+  const log = [
+    'Dec 16 10:00:01 unbound[1:0] info: 192.168.1.23 ads.example.com. A IN',
+    'Dec 16 10:00:01 unbound[1:0] info: ads.example.com. always_null 192.168.1.23@51234 ads.example.com. A IN',
+    'Dec 16 10:00:02 unbound[1:0] info: 192.168.1.23 example.com. AAAA IN',
+    'Dec 16 10:00:03 unbound[1:1] info: fd00::5 example.com. A IN',
+    'Dec 16 10:00:04 unbound[1:0] info: hr-check.home.arpa. inform_redirect 192.168.1.50@40000 t0123456789abcdef.hr-check.home.arpa. A IN',
+    'Dec 16 10:00:04 unbound[1:0] info: 192.168.1.50 t0123456789abcdef.hr-check.home.arpa. A IN',
+    'Dec 16 10:00:05 unbound[1:0] notice: init module 0: validator',
+  ].join('\n');
+  const r = activity.recent(log);
+  assert.deepEqual(r.map((q) => [q.client, q.name, q.type, q.blocked]), [['fd00::5', 'example.com', 'A', false], ['192.168.1.23', 'example.com', 'AAAA', false], ['192.168.1.23', 'ads.example.com', 'A', true]]);
+  const s = activity.summary(log);
+  assert.equal(s.total, 3);
+  assert.equal(s.blocked, 1);
+  assert.deepEqual(s.topDomains[0], { key: 'example.com', count: 2 });
+  assert.deepEqual(s.topClients[0], { key: '192.168.1.23', count: 2 });
+  assert.deepEqual(activity.findCheck(log, 't0123456789abcdef', 'hr-check.home.arpa'), { client: '192.168.1.50' });
+  assert.equal(activity.findCheck(log, 'tffffffffffffffff', 'hr-check.home.arpa'), null);
 });

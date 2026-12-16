@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const net = require('node:net');
 const { normDomain, isIp, normCidr, lines } = require('./validate');
 
 const PRIVATE_NETS = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7', 'fe80::/10'];
@@ -27,7 +28,8 @@ function defaults() {
     queryLog: false,
     localNames: [],
     forwardZones: [],
-    blocking: { enabled: false, answer: 'null', autoUpdate: true, lists: [], allow: [], block: [] },
+    // lists: from the internet ({ url, kind: block|allow }); custom: your own lists (entries in data/custom/<id>.txt)
+    blocking: { enabled: false, answer: 'null', autoUpdate: true, lists: [], custom: [], bypass: [], pausedUntil: null },
   };
 }
 
@@ -108,6 +110,7 @@ function normalise(input, { strict = false } = {}) {
   out.blocking.enabled = bool(b.enabled, d.blocking.enabled);
   out.blocking.answer = oneOf(b.answer, ['null', 'nxdomain'], d.blocking.answer);
   out.blocking.autoUpdate = bool(b.autoUpdate, d.blocking.autoUpdate);
+  out.blocking.pausedUntil = typeof b.pausedUntil === 'string' && Date.parse(b.pausedUntil) > 0 ? new Date(b.pausedUntil).toISOString() : null;
   out.blocking.lists = [];
   for (const l of Array.isArray(b.lists) ? b.lists : []) {
     let url;
@@ -119,6 +122,7 @@ function normalise(input, { strict = false } = {}) {
       id,
       url: url.href,
       name: (typeof l.name === 'string' && l.name.trim() ? l.name.trim() : url.hostname).slice(0, 80),
+      kind: oneOf(l.kind, ['block', 'allow'], 'block'),
       enabled: bool(l.enabled, true),
       // filled in by the downloader
       count: Number.isFinite(l.count) ? l.count : null,
@@ -129,15 +133,34 @@ function normalise(input, { strict = false } = {}) {
       lastModified: typeof l.lastModified === 'string' ? l.lastModified : null,
     });
   }
-  for (const key of ['allow', 'block']) {
-    out.blocking[key] = [];
-    for (const l of lines(b[key])) {
-      const t = l.trim();
-      if (!t || t.startsWith('#')) continue;
-      const dom = normDomain(t.replace(/^\*\./, ''));
-      if (dom) out.blocking[key].push(dom); else bad(`Not a domain name: ${t}`);
-    }
-    out.blocking[key] = [...new Set(out.blocking[key])];
+  out.blocking.custom = [];
+  for (const c of Array.isArray(b.custom) ? b.custom : []) {
+    if (!c || typeof c.id !== 'string' || !/^c[a-f0-9]{11}$/.test(c.id)) { bad('A custom list has no valid id'); continue; }
+    if (out.blocking.custom.some((x) => x.id === c.id)) continue;
+    const name = typeof c.name === 'string' ? c.name.trim().slice(0, 80) : '';
+    if (!name) { bad('Give the list a name'); continue; }
+    out.blocking.custom.push({
+      id: c.id,
+      name,
+      kind: oneOf(c.kind, ['block', 'allow'], 'block'),
+      enabled: bool(c.enabled, true),
+      count: Number.isFinite(c.count) ? c.count : 0,
+      updatedAt: typeof c.updatedAt === 'string' ? c.updatedAt : null,
+    });
+  }
+  // Devices that skip the blocklists. Each must lie inside an allowed network: a bypass entry is also an access rule,
+  // and must never let in an address that the allowed networks keep out.
+  out.blocking.bypass = [];
+  const allowed = new net.BlockList();
+  for (const a of out.allow) { const [ip, bits] = a.split('/'); allowed.addSubnet(ip, Number(bits), ip.includes(':') ? 'ipv6' : 'ipv4'); }
+  for (const l of lines(b.bypass)) {
+    const t = l.trim();
+    if (!t || t.startsWith('#')) continue;
+    const c = normCidr(t);
+    if (!c) { bad(`Not an address or network: ${t}`); continue; }
+    const [ip] = c.split('/');
+    if (!allowed.check(ip, ip.includes(':') ? 'ipv6' : 'ipv4')) { bad(`${t} is not in the allowed networks (Settings)`); continue; }
+    if (!out.blocking.bypass.includes(c)) out.blocking.bypass.push(c);
   }
   return out;
 }
@@ -177,4 +200,7 @@ class Settings {
   }
 }
 
-module.exports = { Settings, normalise, defaults, SettingsError, PRESETS, PRIVATE_NETS };
+// a new id for a custom list
+function customId() { return `c${crypto.randomBytes(6).toString('hex').slice(0, 11)}`; }
+
+module.exports = { Settings, normalise, defaults, SettingsError, PRESETS, PRIVATE_NETS, customId };

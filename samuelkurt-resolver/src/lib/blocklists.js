@@ -74,13 +74,17 @@ async function download(url, { etag, lastModified, fetchImpl = fetch } = {}) {
   }
 }
 
-// Drop names whose parent is also on the list (the parent's zone already covers them) and names that are allowed,
-// together with everything below an allowed name. Returns { domains (sorted), total, dropped }
-function compile(sets, allow = [], exclude = []) {
+// Merge block lists and allow lists into what Unbound gets:
+// - domains: blocked zones. A name goes when a parent is blocked too (the parent's zone covers it), when it is allowed,
+//   or when it lies below an allowed name (an allowed name frees its subdomains).
+// - allowZones: allowed names that sit below a blocked zone. Only these need a zone of their own ("transparent",
+//   the closest zone wins); an allowlist of 100,000 names mostly costs nothing.
+// exclude: names that have a zone of another kind already (reverse zones forwarded to the router).
+function compile(blockSets, allowSets = [], exclude = []) {
   const all = new Set();
-  for (const s of sets) for (const d of s) all.add(d);
-  const total = all.size;
-  const allowed = new Set(allow);
+  for (const s of blockSets) for (const d of s) all.add(d);
+  const allowed = new Set();
+  for (const s of allowSets) for (const d of s) allowed.add(d);
   const excluded = new Set(exclude);
   const keep = [];
   for (const d of all) {
@@ -94,8 +98,20 @@ function compile(sets, allow = [], exclude = []) {
     }
     if (!drop) keep.push(d);
   }
+  const kept = new Set(keep);
+  const allowZones = [];
+  for (const a of allowed) {
+    if (excluded.has(a)) continue;
+    let parent = a;
+    for (let i = parent.indexOf('.'); i !== -1; i = parent.indexOf('.')) {
+      parent = parent.slice(i + 1);
+      if (allowed.has(parent)) break; // the allowed parent's zone covers it
+      if (kept.has(parent)) { allowZones.push(a); break; }
+    }
+  }
   keep.sort();
-  return { domains: keep, total, dropped: total - keep.length };
+  allowZones.sort();
+  return { domains: keep, allowZones, total: all.size, allowed: allowed.size, dropped: all.size - keep.length };
 }
 
 class ListStore {

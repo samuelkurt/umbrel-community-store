@@ -188,3 +188,29 @@ test('DNS client: builds a DO/AD query and reads flags, rcode and records', asyn
   nx.writeUInt16BE(0x8183, 2);
   assert.equal(parseResponse(nx).rcode, 'NXDOMAIN');
 });
+
+test('explain: names the lists that block or allow a name, parents included', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hr-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const settings = new Settings(path.join(dir, 'settings.json'));
+  settings.load();
+  const r = new Resolver({ dataDir: dir, socketPath: path.join(dir, 'x.sock'), logFile: path.join(dir, 'log', 'u.log'), settings, detect: () => [] });
+  r.lists.write('aaaaaaaaaaaa', ['ads.example.com', 'tracker.net']);
+  r.writeCustom('c0123456789a', '# mine\n*.tracker.net\n');
+  r.writeCustom('c0123456789b', 'ok.tracker.net\n');
+  settings.save({ ...settings.value, blocking: { ...settings.value.blocking, enabled: true,
+    lists: [{ id: 'aaaaaaaaaaaa', url: 'https://e.com/l', name: 'Web list', kind: 'block', updatedAt: 'x' }],
+    custom: [{ id: 'c0123456789a', name: 'Mine', kind: 'block' }, { id: 'c0123456789b', name: 'Fine', kind: 'allow' }] } });
+  const e = r.explain('x.ok.tracker.net');
+  assert.deepEqual(e.blockedBy.map((x) => [x.name, x.source, x.rule]), [['Web list', 'url', 'tracker.net'], ['Mine', 'custom', 'tracker.net']]);
+  assert.deepEqual(e.allowedBy.map((x) => [x.name, x.rule]), [['Fine', 'ok.tracker.net']]);
+  assert.deepEqual(r.explain('example.org').blockedBy, []);
+  // the merged file: allowed name below a blocked zone gets a transparent zone of its own
+  const built = r.build();
+  assert.match(built.files['20-blocklist.conf'], /local-zone: "tracker\.net\." always_null/);
+  assert.match(built.files['20-blocklist.conf'], /local-zone: "ok\.tracker\.net\." transparent/);
+  assert.equal(built.block.blocked, 2);
+  // paused: no blocklist file at all
+  settings.save({ ...settings.value, blocking: { ...settings.value.blocking, pausedUntil: new Date(Date.now() + 600000).toISOString() } });
+  assert.ok(!('20-blocklist.conf' in r.build().files));
+});

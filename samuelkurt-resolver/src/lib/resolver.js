@@ -8,7 +8,7 @@ const dgram = require('node:dgram');
 const net = require('node:net');
 const path = require('node:path');
 const { control, parseStatus } = require('./control');
-const { serverConf, blocklistConf } = require('./confgen');
+const { serverConf, blocklistConf, blockingActive, bypassActive, TAG } = require('./confgen');
 const blocklists = require('./blocklists');
 const netinfo = require('./netinfo');
 
@@ -123,29 +123,71 @@ class Resolver {
 
   // --- blocklists ---------------------------------------------------------------------------------------------
 
+  // Your own lists keep the text as you wrote it (comments too) in data/custom/<id>.txt
+  customFile(id) { return path.join(this.dataDir, 'custom', `${id}.txt`); }
+  readCustom(id) { try { return fs.readFileSync(this.customFile(id), 'utf8'); } catch { return ''; } }
+  writeCustom(id, text) {
+    fs.mkdirSync(path.dirname(this.customFile(id)), { recursive: true });
+    fs.writeFileSync(`${this.customFile(id)}.tmp`, text);
+    fs.renameSync(`${this.customFile(id)}.tmp`, this.customFile(id));
+  }
+  removeCustom(id) { fs.rmSync(this.customFile(id), { force: true }); }
+  customDomains(id) { return blocklists.parse(this.readCustom(id)).domains; }
+
+  // Every enabled source with its domains: [{ id, name, kind, source: 'url'|'custom', domains }]
+  sources(s, { kind = null } = {}) {
+    const out = [];
+    let missing = 0;
+    for (const l of s.blocking.lists) {
+      if (!l.enabled || (kind && l.kind !== kind)) continue;
+      const d = this.lists.read(l.id);
+      if (d) out.push({ id: l.id, name: l.name, kind: l.kind, source: 'url', domains: d }); else missing++;
+    }
+    for (const c of s.blocking.custom) {
+      if (!c.enabled || (kind && c.kind !== kind)) continue;
+      out.push({ id: c.id, name: c.name, kind: c.kind, source: 'custom', domains: this.customDomains(c.id) });
+    }
+    return { sources: out, missing };
+  }
+
   blockKey(s) {
-    const lists = s.blocking.lists.filter((l) => l.enabled).map((l) => `${l.id}@${l.updatedAt}`);
+    const lists = s.blocking.lists.filter((l) => l.enabled).map((l) => `${l.id}:${l.kind}@${l.updatedAt}`);
+    const custom = s.blocking.custom.filter((c) => c.enabled).map((c) => `${c.id}:${c.kind}@${c.updatedAt}`);
     const reverse = s.forwardZones.map((z) => z.domain);
-    return JSON.stringify([lists, s.blocking.allow, s.blocking.block, s.blocking.answer, reverse]);
+    return JSON.stringify([lists, custom, s.blocking.answer, bypassActive(s), reverse]);
   }
 
   blockText(s) {
     const key = this.blockKey(s);
     if (this.blockCache && this.blockCache.key === key) return this.blockCache;
-    const sets = [s.blocking.block];
-    let missing = 0;
-    for (const l of s.blocking.lists.filter((x) => x.enabled)) {
-      const d = this.lists.read(l.id);
-      if (d) sets.push(d); else missing++;
-    }
+    const { sources, missing } = this.sources(s);
     const exclude = s.forwardZones.map((z) => z.domain);
-    const c = blocklists.compile(sets, s.blocking.allow, exclude);
+    const c = blocklists.compile(sources.filter((x) => x.kind === 'block').map((x) => x.domains), sources.filter((x) => x.kind === 'allow').map((x) => x.domains), exclude);
     let domains = c.domains;
     let truncated = 0;
     if (domains.length > blocklists.MAX_DOMAINS) { truncated = domains.length - blocklists.MAX_DOMAINS; domains = domains.slice(0, blocklists.MAX_DOMAINS); }
-    const allow = s.blocking.allow.filter((d) => !exclude.includes(d));
-    this.blockCache = { key, text: blocklistConf(domains, allow, s.blocking.answer), info: { blocked: domains.length, total: c.total, dropped: c.dropped, truncated, missing } };
+    const text = blocklistConf(domains, c.allowZones, s.blocking.answer, { tag: bypassActive(s) ? TAG : null });
+    this.blockCache = { key, text, info: { blocked: domains.length, total: c.total, allowed: c.allowed, dropped: c.dropped, truncated, missing } };
     return this.blockCache;
+  }
+
+  // Why is a name blocked (or not)? Looks at the name and each parent in every enabled list.
+  explain(name) {
+    const s = this.settings.value;
+    const cands = [];
+    for (let d = name; d.includes('.'); d = d.slice(d.indexOf('.') + 1)) cands.push(d);
+    const hits = (domains) => {
+      const set = domains instanceof Set ? domains : new Set(domains);
+      return cands.find((c) => set.has(c)) || null;
+    };
+    const out = { blockedBy: [], allowedBy: [] };
+    for (const src of this.sources(s).sources) {
+      const rule = hits(src.domains);
+      if (rule) (src.kind === 'allow' ? out.allowedBy : out.blockedBy).push({ id: src.id, name: src.name, source: src.source, rule });
+    }
+    out.active = blockingActive(s);
+    out.bypass = s.blocking.bypass;
+    return out;
   }
 
   // --- config files -------------------------------------------------------------------------------------------
@@ -156,10 +198,8 @@ class Resolver {
     const srv = serverConf(s, addrs);
     const files = { '10-server.conf': srv.text };
     let block = null;
-    if (s.blocking.enabled) {
-      block = this.blockText(s);
-      files['20-blocklist.conf'] = block.text;
-    }
+    if (s.blocking.enabled) block = this.blockText(s);
+    if (blockingActive(s)) files['20-blocklist.conf'] = block.text;
     return { files, restartKey: srv.restartKey, listen: srv.listen, ipv6: srv.ipv6, block: block && block.info, addrs };
   }
 

@@ -12,6 +12,17 @@ const CACHE = {
 // Answers that point into these networks are dropped when they come from the internet (DNS rebinding protection).
 const REBIND_NETS = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10', 'fd00::/8', 'fe80::/10', '::ffff:0:0/96'];
 
+const TAG = 'blocking';
+const CHECK_ZONE = 'hr-check.home.arpa';
+
+// Blocklists apply now: on, and not paused
+function blockingActive(settings, now = Date.now()) {
+  const b = settings.blocking;
+  return !!(b.enabled && !(b.pausedUntil && Date.parse(b.pausedUntil) > now));
+}
+// Some devices skip the blocklists: then the zones are tagged
+function bypassActive(settings, now) { return blockingActive(settings, now) && settings.blocking.bypass.length > 0; }
+
 const HEADER = '# Written by the Home Resolver panel. Do not edit: the panel replaces this file.\n';
 
 const q = (s) => `"${s}"`;
@@ -43,6 +54,21 @@ function serverConf(settings, addrs) {
   add('access-control: 127.0.0.0/8 allow');
   add('access-control: ::1/128 allow');
   for (const net of settings.allow) add(`access-control: ${net} allow`);
+  const tagged = bypassActive(settings);
+  if (tagged) {
+    // Blocked zones carry the tag "blocking"; every access rule gets it except the devices that skip blocking,
+    // which get an untagged rule of their own (the most specific rule wins).
+    const bypass = new Set(settings.blocking.bypass);
+    add(`define-tag: "${TAG}"`);
+    for (const net of ['127.0.0.0/8', '::1/128', ...settings.allow]) if (!bypass.has(net)) add(`access-control-tag: ${net} "${TAG}"`);
+    for (const net of settings.blocking.bypass) if (!settings.allow.includes(net)) add(`access-control: ${net} allow`);
+  }
+
+  o.push('', '    # "Is this device using it?": the panel asks the browser to look up <random>.' + CHECK_ZONE);
+  o.push('    # and finds the token in the log, with the address the query came from.');
+  add(`local-zone: "${CHECK_ZONE}." inform_redirect`);
+  add(`local-data: "${CHECK_ZONE}. 60 IN A 0.0.0.0"`);
+  add(`local-data: "${CHECK_ZONE}. 60 IN AAAA ::"`);
 
   o.push('', '    # Privacy and hardening');
   add('qname-minimisation: yes');
@@ -74,6 +100,7 @@ function serverConf(settings, addrs) {
 
   o.push('', '    # Log');
   add(`log-queries: ${settings.queryLog ? 'yes' : 'no'}`);
+  add(`log-local-actions: ${settings.queryLog ? 'yes' : 'no'}`); // which queries were blocked
   add('log-servfail: yes');
 
   if (settings.localNames.length) {
@@ -98,17 +125,20 @@ function serverConf(settings, addrs) {
     }
   }
   o.push('');
-  return { text: o.join('\n'), restartKey: JSON.stringify({ listen, ip6 }), listen, ipv6: ip6 };
+  return { text: o.join('\n'), restartKey: JSON.stringify({ listen, ip6 }), listen, ipv6: ip6, tagged };
 }
 
-// domains: sorted, deduplicated, already reduced (no name whose parent is also blocked)
-function blocklistConf(domains, allow, answer) {
+// domains and allowZones come from blocklists.compile. With tag set, the blocked zones only apply to clients whose
+// access rule carries that tag (devices on the bypass list have an untagged rule of their own).
+function blocklistConf(domains, allowZones, answer, { tag = null } = {}) {
   const type = answer === 'nxdomain' ? 'always_nxdomain' : 'always_null';
   const parts = [HEADER, 'server:\n'];
-  for (const d of domains) parts.push(`    local-zone: "${d}." ${type}\n`);
-  // An allowed name gets its own zone, the closest zone wins, so it resolves normally (and so do its subdomains).
-  for (const d of allow) parts.push(`    local-zone: "${d}." transparent\n`);
+  for (const d of domains) {
+    parts.push(`    local-zone: "${d}." ${type}\n`);
+    if (tag) parts.push(`    local-zone-tag: "${d}." "${tag}"\n`);
+  }
+  for (const d of allowZones) parts.push(`    local-zone: "${d}." transparent\n`);
   return parts.join('');
 }
 
-module.exports = { serverConf, blocklistConf, CACHE, REBIND_NETS, ipv6Enabled };
+module.exports = { serverConf, blocklistConf, blockingActive, bypassActive, CACHE, REBIND_NETS, ipv6Enabled, TAG, CHECK_ZONE };
