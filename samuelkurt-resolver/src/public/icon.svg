@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <rect width="256" height="256" rx="56" fill="#1d5fae"/>
+  <!-- the root asks down the tree: root, top-level domain, domain -->
+  <g stroke="#bcd9ff" stroke-width="10" stroke-linecap="round" fill="none">
+    <path d="M128 76 72 132M128 76l56 56M184 132l-28 52M184 132l28 52"/>
+  </g>
+  <circle cx="128" cy="68" r="26" fill="#ffffff"/>
+  <circle cx="72" cy="140" r="20" fill="#8ec0ff"/>
+  <circle cx="184" cy="140" r="20" fill="#ffffff"/>
+  <circle cx="152" cy="192" r="16" fill="#8ec0ff"/>
+  <circle cx="216" cy="192" r="16" fill="#ffffff"/>
+</svg>

@@ -1,0 +1,39 @@
+manifestVersion: 1
+id: samuelkurt-resolver
+name: Home Resolver
+tagline: Your own recursive DNS resolver, with DNSSEC and optional blocklists
+icon: https://raw.githubusercontent.com/samuelkurt/umbrel-community-store/main/samuelkurt-resolver/icon.svg
+category: networking
+version: "0.1.0"
+port: 3990
+description: >-
+  Runs Unbound on your Umbrel as a recursive DNS resolver for your whole
+  network. It asks the root name servers and each domain's own name servers
+  itself, so no DNS provider (Google, Cloudflare, your internet provider) sees
+  which names your devices look up. Answers are checked with DNSSEC and kept
+  in a cache.
+
+
+  The panel shows whether the resolver runs, how many queries it answered and
+  how many came from the cache, and lets you test a name, add local names for
+  devices at home (nas.home.arpa), forward the router's own domain to the
+  router, choose which networks may use it, and turn on blocklists (StevenBlack,
+  HaGeZi or your own) to block ads, trackers and malware.
+
+
+  Setup: enter the Umbrel's address as the only DNS server in your router.
+  The resolver uses port 53, so it cannot run next to Pi-hole or AdGuard Home.
+developer: samuelkurt
+website: https://github.com/samuelkurt/umbrel-community-store
+submitter: samuelkurt
+submission: https://github.com/samuelkurt/umbrel-community-store
+repo: https://github.com/samuelkurt/umbrel-community-store
+support: https://github.com/samuelkurt/umbrel-community-store/issues
+gallery: []
+releaseNotes: >-
+  0.1.0: first release. Unbound 1.26.3, recursive with DNSSEC; panel with overview, test lookups, DNSSEC check,
+  blocklists, local names, router domain forwarding, allowed networks, cache settings and log.
+dependencies: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""
