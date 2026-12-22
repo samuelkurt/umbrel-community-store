@@ -22,7 +22,8 @@ test('from an empty folder to a blocked ad, and everything around it', { timeout
   t.after(() => { for (const k of kids) k.kill('SIGKILL'); fs.rmSync(data, { recursive: true, force: true }); });
   const [dnsPort, unboundPort, forwardPort, panelPort, webPort] = await Promise.all([1, 2, 3, 4, 5].map(freePort));
   // "Unbound": every name exists; its control socket knows "status"
-  const unbound = new Listeners(async (m) => { const q = wire.parseQuery(m); return wire.buildAnswer(q, q.type === 1 ? { answers: [{ name: null, type: 'A', ttl: 300, data: wire.ipBytes('93.184.216.34') }] } : { authority: [wire.negativeSoa(60)] }); }, unboundPort);
+  let internet = true;
+  const unbound = new Listeners(async (m) => { const q = wire.parseQuery(m); if (!internet) return wire.buildAnswer(q, { rcode: 2 }); if (q.name.includes('missing')) return wire.buildAnswer(q, { rcode: 3, authority: [wire.negativeSoa(60)] }); return wire.buildAnswer(q, q.type === 1 ? { answers: [{ name: null, type: 'A', ttl: 300, data: wire.ipBytes('93.184.216.34') }] } : { authority: [wire.negativeSoa(60)] }); }, unboundPort);
   await unbound.sync([{ address: '127.0.0.1', bind: '127.0.0.1' }]);
   fs.mkdirSync(path.join(data, 'run'));
   const commands = [];
@@ -96,15 +97,35 @@ test('from an empty folder to a blocked ad, and everything around it', { timeout
   assert.equal(await dns('wikipedia.org'), '185.15.58.227');
   const mem = await api('GET', 'cache?q=example.com');
   assert.deepEqual([mem.entries[0].name, mem.entries[0].type, mem.entries[0].answers], ['example.com', 'A', [{ type: 'A', data: '93.184.216.34' }]]);
+  // the automatic list: from web addresses and from what is asked most; survives an outage
+  for (let i = 0; i < 4; i++) await dns('often.example');
+  await dns('rarely.example');
+  await until(async () => (await api('GET', 'queries?domain=often')).rows.length === 4, 'log');
+  const au = await api('PUT', 'auto', { enabled: true, top: 100, minutes: 60, text: 'https://site.example/page?x=1\nmissing.example\nmine.example' });
+  assert.deepEqual([au.code, au.names.names.length], [200, 6]);
+  const list = await until(async () => { const r = await api('GET', 'auto'); return r.at && !r.state.running && r; }, 'first round');
+  const stored = list.entries.map((x) => x.name);
+  assert.ok(['site.example', 'www.site.example', 'often.example'].every((n) => stored.includes(n)) && !stored.includes('rarely.example'), String(stored));
+  assert.deepEqual(list.missing.sort(), ['missing.example', 'www.missing.example']);
+  assert.equal(await dns('mine.example'), '0.0.0.0', 'on the automatic list and on a blocklist: stays blocked');
+  internet = false;
+  await api('POST', 'flush', {});
+  assert.deepEqual([await dns('site.example'), await dns('rarely.example')], ['93.184.216.34', 'SERVFAIL'], 'the internet is gone, the list still answers');
+  await api('POST', 'auto-run', {});
+  const bad = await until(async () => { const r = await api('GET', 'auto'); return r.state.error && !r.state.running && r; }, 'round without internet');
+  assert.ok(/stay in use/.test(bad.state.error) && bad.count === list.count);
+  internet = true;
+  await api('PUT', 'auto', { enabled: false });
+  assert.equal((await api('POST', 'auto-run', {})).code, 400);
   const why = await api('POST', 'test', { name: 'https://sub.mine.example/path' });
   assert.deepEqual([why.name, why.status, why.explain.reasons[0].label], ['sub.mine.example', 'list', 'Mine']);
 
   // the log and the numbers
-  const log = await until(async () => { const r = await api('GET', 'queries?status=blocked&domain=mine'); return r.rows.length >= 2 && r; }, 'log');
+  const log = await until(async () => { const r = await api('GET', 'queries?status=blocked&domain=sub.mine'); return r.rows.length >= 2 && r; }, 'log');
   assert.deepEqual([log.rows[0].domain, log.rows[0].via, log.rows[0].client, log.rows[0].type], ['sub.mine.example', 'Mine', '127.0.0.1', 'A']);
   const d = await api('GET', 'dashboard');
   assert.ok(d.summary.total > 14 && d.summary.byStatus.local >= 8 && d.time.length > 0);
-  assert.deepEqual([d.summary.blocked, d.top.by.map((x) => x.key).sort()], [7, ['Ads', 'Mine', 'two.example']]);
+  assert.deepEqual([d.summary.blocked, d.top.by.map((x) => x.key).sort()], [8, ['Ads', 'Mine', 'two.example']]);
   const check = await api('POST', 'device-check');
   assert.equal((await api('GET', `device-check?token=${check.token}`)).ip, undefined);
   await dns(`${check.token}.${check.zone}`);

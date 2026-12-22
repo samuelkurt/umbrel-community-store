@@ -29,6 +29,7 @@ function defaults() {
     routerNames: true, // ask the router what a device is called
     records: [],
     dnsLists: [],
+    auto: { enabled: false, top: 500, minutes: 60 }, // the automatic list; your names for it are in data/dns/auto.txt
     forwardZones: [],
     special: { mozilla: true, relay: true, ddr: true },
     rateLimit: { count: 1000, seconds: 60 },
@@ -141,6 +142,8 @@ function normalise(input, { strict = false } = {}) {
     if (!text(l.name)) { bad('Give the list a name'); return null; }
     return { id: l.id, name: text(l.name, 80), enabled: bool(l.enabled, true), count: int(l.count, 0, 1e9, 0), skipped: int(l.skipped, 0, 1e9, 0), updatedAt: text(l.updatedAt) || null };
   });
+  const AU = obj(s.auto);
+  out.auto = { enabled: bool(AU.enabled, false), top: oneOf(Number(AU.top), [0, 100, 500, 1000, 5000], d.auto.top), minutes: oneOf(Number(AU.minutes), [15, 60, 360, 1440], d.auto.minutes) };
   out.forwardZones = each(s.forwardZones, (z) => {
     const domain = z.domain ? normDomain(String(z.domain), { allowSingleLabel: true }) : null;
     const cidr = z.network ? normCidr(String(z.network)) : null;

@@ -15,6 +15,7 @@ const { Notices } = require('./lib/notices');
 const netinfo = require('./lib/netinfo');
 const dhcp = require('./lib/dhcp');
 const { parseRecords } = require('./lib/records');
+const auto = require('./lib/auto');
 const ntp = require('./lib/ntp');
 const ipc = require('./lib/ipc');
 const wire = require('./lib/wire');
@@ -104,6 +105,7 @@ async function load() {
   // your own lists from versions before 0.3 are still plain text; the panel converts them, but they have to work at once
   const custom = s.blocking.custom.map((l) => (l.format === SCHEMA ? { id: l.id, file: store.file(l.id) } : { id: l.id, entries: parseList(store.readCustom(l.id), l).entries }));
   await core.configure(s, { leases, dns: s.dnsLists.filter((l) => l.enabled).map(dnsList), lists: [...s.blocking.lists.map((l) => ({ id: l.id, file: store.file(l.id) })), ...custom] });
+  loadAuto(s);
   notices.removeCode('RULE');
   for (const p of core.matcher.problems) notices.add('RULE', `${p.list ? `List "${p.list}"` : `Rule ${p.rule}`}: ${p.error}`, p.list || p.rule);
   await network(true);
@@ -122,6 +124,20 @@ function dnsList(l) {
   try { records = parseRecords(fs.readFileSync(path.join(DATA, 'dns', `${l.id}.txt`), 'utf8')).records; } catch (e) { notices.add('DNS_LIST', `The DNS list "${l.name}" cannot be read: ${e.message}`, l.id); }
   dnsCache.set(l.id, { at: l.updatedAt, records });
   return { name: l.name, records };
+}
+
+function loadAuto(s) {
+  const v = s.auto.enabled ? auto.read(DATA) : null;
+  core.setAuto(v && v.names, s.auto.minutes * 60000 * 2 + 30 * 60000); // two rounds may fail before a real lookup goes first
+}
+// Addresses of one name straight from Unbound, past our own lists and cache (or the list would only ever confirm itself)
+async function resolveName(name) {
+  const one = async (type) => { const i = wire.inspect(await channel.ask(wire.buildQuery(name, type), 9000)); if (i.rcode !== 0 && i.rcode !== 3) throw new Error('failed'); return i; };
+  try {
+    const [a, aaaa] = await Promise.all([one('A'), one('AAAA')]);
+    if (a.rcode === 3 || (!a.addresses.length && !aaaa.addresses.length)) return { name, status: 'missing' };
+    return { name, status: 'ok', a: a.addresses, aaaa: aaaa.addresses, cnames: [...new Set([...a.cnames, ...aaaa.cnames])] };
+  } catch { return { name, status: 'failed' }; }
 }
 
 function readCert() {
@@ -280,6 +296,12 @@ const routes = {
     }
     return { total, entries: out };
   },
+  'POST /resolve': async ({ names = [] }) => {
+    const todo = names.slice(0, 200); const out = [];
+    await Promise.all(Array.from({ length: 12 }, async () => { while (todo.length) out.push(await resolveName(todo.shift())); })); // 12 at a time: devices come first
+    return { results: out };
+  },
+  'POST /auto': async () => { loadAuto(settings.value); return { names: core.auto ? core.auto.size : 0 }; },
   'GET /lookup': async ({ host }) => { const a = wire.inspect(await channel.ask(wire.buildQuery(host, 'A'), 8000)); return { addresses: a.addresses }; },
   'GET /network': async () => { await devices(); return { neighbours: neighbours.map((n) => ({ ...n, name: core.client(n.ip).name, groups: core.client(n.ip).groups })), leases, gateway }; },
   'GET /client': async ({ ip }) => { const c = core.client(ip); return { ip: c.ip, mac: c.mac, name: c.name, groups: c.groups }; },

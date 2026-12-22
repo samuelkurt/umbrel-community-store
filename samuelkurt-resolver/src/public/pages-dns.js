@@ -95,6 +95,7 @@ VIEWS.names = async () => {
           <details class="small"><summary>What a line can look like</summary><p><code>wikipedia.org 185.15.58.224</code>, <code>wikipedia.org A 185.15.58.224</code>, <code>wikipedia.org = 185.15.58.224</code>, output of <code>dig</code> (<code>wikipedia.org. 300 IN A 185.15.58.224</code>), hosts files (<code>185.15.58.224 wikipedia.org</code>), tables (<code>wikipedia.org,A,185.15.58.224</code>), dnsmasq (<code>address=/example.org/192.168.1.9</code>). <code>*.example.org</code> stands for everything below a name. <code>#</code> starts a comment.</p></details>
           <div class="row"><label class="btnlike small">Import a file …<input type="file" id="efile" accept=".txt,.hosts,.conf,.csv,.zone,.list,text/plain,text/csv"></label><span class="grow"></span><button type="button" class="ghost" id="ecancel">Cancel</button><button class="primary" id="esave">${editing.id ? 'Save list' : 'Create list'}</button></div></form>` : ''}
         ${S.dnsLists.length ? `<table class="t"><thead><tr><th>On</th><th>List</th><th class="num">Entries</th><th></th></tr></thead><tbody>${S.dnsLists.map((l) => `<tr data-l="${l.id}"><td>${switchHtml(`l-${l.id}`, l.enabled, l.name)}</td><td><b>${esc(l.name)}</b> <span class="small muted">changed ${ago(l.updatedAt)}${l.skipped ? ` · <span class="warn-text">${plural(l.skipped, 'line')} not usable</span>` : ''}</span></td><td class="num">${fmt(l.count)}</td><td class="acts"><button class="small" data-show>${openList && openList.id === l.id ? 'Hide' : 'Show'}</button> <button class="small" data-edit>Edit</button> <button class="small ghost" data-del>Delete</button></td></tr>${openList && openList.id === l.id ? `<tr class="detail"><td colspan="4"><div class="scroll"><table class="t"><tbody>${openList.records.map((r) => `<tr><td class="mono wrap">${esc(r.name)}</td><td>${esc(r.type)}</td><td class="mono wrap">${esc(r.value)}</td></tr>`).join('')}</tbody></table></div>${openList.count > openList.records.length ? `<p class="small muted">The first ${openList.records.length} of ${fmt(openList.count)}.</p>` : ''}</td></tr>` : ''}`).join('')}</tbody></table><p class="small muted">If a name is in several places, the single entries above count first, then the lists from top to bottom.</p>` : editing ? '' : '<p class="empty">No lists yet.</p>'}</div>
+      <div class="card" id="auto"></div>
       <div class="card"><h2>What the resolver remembers</h2><p class="small muted">Answers it has looked up lately. "Keep" makes one an entry of your own, so it stays the same from then on.</p>
         <form id="mem" class="row"><input type="search" name="q" class="grow" placeholder="part of a name; empty for the latest" autocapitalize="off"><button>Show</button></form><div id="memory"></div></div>
       <form id="f">
@@ -119,6 +120,36 @@ VIEWS.names = async () => {
     const x = await api('POST', 'test', { name, type: r.type }).catch(() => null);
     const got = x && x.answer ? x.answer.answer.map((a) => a.data) : [];
     return `<div class="notice ${got.length ? 'ok' : 'err'} small">${got.length ? '✓' : '✗'} Tested: <code>${esc(name)}</code> in ${esc(r.type)} → <code>${esc(got.join(', ') || (x && x.answer ? x.answer.rcode : 'no answer'))}</code></div>`;
+  };
+  // the automatic list has a card of its own that refreshes while names are being looked up
+  let auto = null; let autoTimer = null; let autoFilter = '';
+  let autoDirty = false; // something in the form was changed and not saved yet: then only the status line is refreshed
+  const autoStatus = (a) => (!a.enabled ? '' : `<div class="notice ${a.state.error ? 'err' : 'info'} small" aria-live="polite">${a.state.running ? `Going through the names: ${fmt(a.state.done)} of ${fmt(a.state.total)} …` : a.state.error ? esc(a.state.error) : a.at ? `<b>${plural(a.count, 'name')}</b> stored, last round ${ago(a.at)}.${a.missing.length ? ` ${plural(a.missing.length, 'name does', 'names do')} not exist or have no address.` : ''}${a.failed.length ? ` ${plural(a.failed.length, 'name')} could not be looked up this time.` : ''}` : 'The first round starts in a moment.'}</div>`);
+  const drawAuto = async (fresh = false) => {
+    if (!auto || fresh) auto = await api('GET', `auto?q=${encodeURIComponent(autoFilter)}`).catch((e) => ({ error: e.message }));
+    const el = $('#auto'); if (!el) return;
+    if (auto.error) { el.innerHTML = `<h2>Automatic list</h2><p class="notice err">${esc(auto.error)}</p>`; return; }
+    const a = auto; const run = a.state.running;
+    clearTimeout(autoTimer);
+    if (run || (a.enabled && !a.at && !a.state.error)) autoTimer = setTimeout(() => { if ($('#auto')) drawAuto(true); }, 1200);
+    if (autoDirty && $('#af')) { $('#astatus').innerHTML = autoStatus(a); return; }
+    const openNames = $('#anames') && $('#anames').open;
+    el.innerHTML = `<div class="head tight"><h2>Automatic list</h2>${switchHtml('aon', a.enabled, 'Automatic list')}</div>
+      <p class="small muted">Goes through names and web addresses by itself, looks up where they lead, and keeps the answers here. Because addresses change, it does so again and again. Your devices get these answers at once, and they keep working when looking up names fails.</p>
+      <div id="astatus">${autoStatus(a)}</div>
+      <form id="af"><label class="f"><span>Names or web addresses</span><textarea id="atext" rows="6" spellcheck="false" placeholder="https://de.wikipedia.org/wiki/DNS&#10;heise.de&#10;github.com, umbrel.com">${esc(a.text)}</textarea><small>One per line, or separated by commas. From a web address only the name counts. For <code>heise.de</code>, <code>www.heise.de</code> comes along.</small></label>
+        ${opt('Also what your devices ask most', a.logged ? 'Taken from the query log of the last 30 days, asked at least 3 times. Blocked names are left out.' : 'Needs names in the query log; they are hidden now (Settings, Privacy).', `<select id="atop">${options([[0, 'no'], [100, 'the top 100'], [500, 'the top 500'], [1000, 'the top 1,000'], [5000, 'the top 5,000']], a.top)}</select>`)}
+        ${opt('Go through them', 'More often keeps addresses more current, less often means fewer lookups.', `<select id="amin">${options([[15, 'every 15 minutes'], [60, 'every hour'], [360, 'every 6 hours'], [1440, 'once a day']], a.minutes)}</select>`)}
+        <div class="row spaced-s"><label class="btnlike small">Import a file …<input type="file" id="afile" accept=".txt,.csv,.list,.html,text/plain,text/csv"></label><span class="grow"></span>${a.enabled ? `<button type="button" id="arun" ${run ? 'disabled' : ''}>Go through them now</button>` : ''}<button class="primary" id="asave">${a.enabled ? 'Save' : 'Save and turn on'}</button></div></form>
+      ${a.count ? `<details id="anames" class="spaced"${openNames ? ' open' : ''}><summary>Show the ${plural(a.count, 'name')}</summary><input type="search" id="afl" class="spaced-s" placeholder="Filter by name or address" value="${esc(autoFilter)}"><div class="scroll"><table class="t"><tbody>${a.entries.map((e) => `<tr><td class="mono wrap wide">${esc(e.name)}</td><td class="mono small wrap">${esc([...e.a, ...e.aaaa].join(', '))}</td><td class="small muted nowrap">${ago(e.at)}</td></tr>`).join('') || '<tr><td>No name matches.</td></tr>'}</tbody></table></div>${a.found > a.entries.length ? `<p class="small muted">The first ${a.entries.length} of ${fmt(a.found)}.</p>` : ''}${a.missing.length ? `<p class="small muted wrap">Without an address: ${a.missing.slice(0, 40).map(esc).join(', ')}${a.missing.length > 40 ? ' …' : ''}</p>` : ''}</details>` : ''}
+      <p class="small muted">Order: your entries and DNS lists first, then blocking, then this list. So it never brings back a blocked name.</p>`;
+    $('#af').oninput = () => { autoDirty = true; };
+    const put = async (enabled) => { const r = await save('PUT', 'auto', { enabled, text: $('#atext').value, top: Number($('#atop').value), minutes: Number($('#amin').value) }, enabled ? 'Saved. Going through the names now.' : 'The automatic list is off.'); if (r.names && r.names.skipped) toast(`${plural(r.names.skipped, 'line')} without a usable name.`, true); autoDirty = false; auto = null; await new Promise((x) => setTimeout(x, 300)); await drawAuto(true); };
+    $('#aon').onchange = (e) => act(e.target, () => put(e.target.checked));
+    $('#af').onsubmit = (e) => { e.preventDefault(); act($('#asave'), () => put(true), 'Saving …'); };
+    if ($('#arun')) $('#arun').onclick = (e) => act(e.target, async () => { await api('POST', 'auto-run', {}); await new Promise((x) => setTimeout(x, 300)); await drawAuto(true); });
+    $('#afile').onchange = async (e) => { const x = e.target.files[0]; if (!x) return; const t = await x.text(); const b = $('#atext'); b.value = b.value.trim() ? `${b.value.trimEnd()}\n${t}` : t; autoDirty = true; toast(`${x.name} is in the field. Save to use it.`); };
+    if ($('#afl')) { let w; $('#afl').oninput = (e) => { autoFilter = e.target.value.trim(); clearTimeout(w); w = setTimeout(async () => { await drawAuto(true); const n = $('#afl'); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }, 300); }; }
   };
   const wire = () => {
     const f = $('#add'); const E = f.elements;
@@ -162,6 +193,7 @@ VIEWS.names = async () => {
         openList = await api('GET', `dns-lists/${id}`); draw();
       }, 'Saving …'); };
     }
+    drawAuto();
     // the cache
     $('#mem').onsubmit = (e) => { e.preventDefault(); act($('button', e.target), async () => {
       const r = await api('GET', `cache?q=${encodeURIComponent(new FormData(e.target).get('q').trim())}`);

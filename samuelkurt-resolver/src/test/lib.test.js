@@ -199,6 +199,15 @@ test('DNS lists: every usual way to write a line', () => {
   assert.match(p.samples[1], /"999\.1\.1\.1" is not an IPv4 address/);
 });
 
+test('automatic list: names from any text; a round keeps what it cannot look up', async () => {
+  const auto = require('../lib/auto');
+  assert.deepEqual(auto.namesFrom('https://de.wikipedia.org/wiki/DNS\n1,google.com\nheise.de/news https://www.golem.de:443/x # note\n192.168.1.1\nhttps://[2001:db8::1]/\nno names here\n*.umbrel.com').names, ['de.wikipedia.org', 'google.com', 'www.google.com', 'heise.de', 'www.heise.de', 'www.golem.de', 'umbrel.com', 'www.umbrel.com']);
+  const old = { names: { 'a.com': { a: ['1.1.1.1'], aaaa: [], cnames: [], at: 5 }, 'gone.com': { a: ['2.2.2.2'], aaaa: [], cnames: [], at: 5 }, 'removed.com': { a: ['3.3.3.3'], aaaa: [], cnames: [], at: 5 } } };
+  const v = await auto.collect({ names: ['a.com', 'gone.com', 'new.com', 'bad.com'], old, now: () => 100, batch: 2, resolve: async (names) => names.map((name) => (name === 'new.com' ? { name, status: 'ok', a: ['4.4.4.4'], aaaa: ['::4'], cnames: ['x.net'] } : { name, status: name === 'gone.com' ? 'missing' : 'failed' })) });
+  assert.deepEqual(v.names, { 'a.com': old.names['a.com'], 'new.com': { a: ['4.4.4.4'], aaaa: ['::4'], cnames: ['x.net'], at: 100 } });
+  assert.deepEqual([v.missing, v.failed], [['gone.com'], ['a.com', 'bad.com']]);
+});
+
 test('cache: expiry, old answers, size', () => {
   const c = new Cache({ entries: 2 });
   const info = { rcode: 0, answers: 1, minTtl: 10, negTtl: null };

@@ -9,6 +9,7 @@ const { Settings, normalise, defaults, newId, SCHEMA, blockingActive } = require
 const { LISTS, UPSTREAMS, SERVICES } = require('./lib/catalog');
 const lists = require('./lib/lists');
 const { checkRecord, parseRecords } = require('./lib/records');
+const auto = require('./lib/auto');
 const { QueryDb, STATUS } = require('./lib/db');
 const { importPihole } = require('./lib/importer');
 const { mobileconfig } = require('./lib/profile');
@@ -90,6 +91,45 @@ function listsDue(now = new Date()) {
   return due.length ? { ids: due.map((l) => l.id) } : null;
 }
 const saveCustom = (l, text) => ({ ...l, ...store.writeCustom(l.id, text, l), samples: undefined, format: SCHEMA, updatedAt: new Date().toISOString() });
+
+// --- the automatic list -------------------------------------------------------------------------------------------------------
+
+const autoState = { running: false, done: 0, total: 0, again: false, error: null };
+async function autoNames() {
+  const s = settings.value;
+  const own = auto.namesFrom(store.readDns('auto')).names;
+  let asked = [];
+  if (s.auto.top) {
+    // what your devices asked at least three times in the last 30 days and got an answer for
+    const rows = await log('top', 'domains', { from: Date.now() - 30 * 864e5 }, s.auto.top + 200, s.privacy.hideDomains).catch(() => []);
+    const mine = new Set(s.records.map((r) => r.name));
+    const elsewhere = (n) => s.forwardZones.some((z) => z.domain && (n === z.domain || n.endsWith(`.${z.domain}`))); // the router's names
+    asked = rows.filter((r) => r.n >= 3 && r.key.includes('.') && !r.key.endsWith('.arpa') && r.key !== s.domain.name && !r.key.endsWith(`.${s.domain.name}`) && !mine.has(r.key) && !elsewhere(r.key) && normDomain(r.key)).slice(0, s.auto.top).map((r) => r.key);
+  }
+  return { own, asked, all: [...new Set([...own, ...asked])].slice(0, auto.MAX_NAMES) };
+}
+async function runAuto() {
+  if (autoState.running) { autoState.again = true; return; }
+  Object.assign(autoState, { running: true, done: 0, total: 0, again: false, error: null });
+  try {
+    const { all } = await autoNames();
+    autoState.total = all.length;
+    const v = await auto.collect({ names: all, old: auto.read(DATA), resolve: async (names) => (await engine('POST', '/resolve', { names }, 120000)).results, progress: (d) => { autoState.done = d; } });
+    // nothing at all worked: the internet or the engine is down, so keep what is there, with its age
+    if (all.length && v.failed.length === all.length) throw new Error('No name could be looked up. The last known answers stay in use.');
+    auto.write(DATA, v);
+    await engine('POST', '/auto', {});
+  } catch (e) { autoState.error = e.message; } finally { autoState.running = false; autoState.last = Date.now(); }
+  if (autoState.again) await runAuto();
+}
+function autoDue() {
+  const a = settings.value.auto;
+  if (!a.enabled || autoState.running) return false;
+  const v = auto.read(DATA);
+  // after a failed round try again in 5 minutes, not only at the next turn
+  if (autoState.error) return Date.now() - autoState.last > 5 * 60000;
+  return !v || Date.now() - v.at >= a.minutes * 60000 - 5000;
+}
 
 // --- query log ------------------------------------------------------------------------------------------------------------------
 
@@ -253,6 +293,20 @@ const routes = {
     try { return { ...(await change((s) => { s.dnsLists = s.dnsLists.map((x) => (x.id === id ? l : x)); })), samples }; } catch (e) { store.writeDns(id, before); throw e; }
   },
   'DELETE dns-lists/:id': async ({ id }) => { const r = await change((s) => { s.dnsLists = s.dnsLists.filter((x) => x.id !== id); }); store.removeDns(id); return r; },
+  // the automatic list
+  'GET auto': async ({ query }) => {
+    const v = auto.read(DATA); const q = String(query.q || '').toLowerCase(); const text = store.readDns('auto');
+    const names = v ? Object.entries(v.names).sort(([x], [y]) => x.localeCompare(y)) : [];
+    const hits = q ? names.filter(([n, e]) => n.includes(q) || [...e.a, ...e.aaaa].some((ip) => ip.startsWith(q))) : names;
+    return { ...settings.value.auto, text, own: auto.namesFrom(text).names.length, state: autoState, at: v ? v.at : null, count: names.length, found: hits.length, entries: hits.slice(0, 300).map(([name, e]) => ({ name, a: e.a, aaaa: e.aaaa, at: e.at })), missing: v ? v.missing : [], failed: v ? v.failed : [], logged: settings.value.privacy.level === 0 };
+  },
+  'PUT auto': async ({ body }) => {
+    if (typeof body.text === 'string') store.writeDns('auto', body.text);
+    const r = await change((s) => { s.auto = { ...s.auto, ...Object.fromEntries(['enabled', 'top', 'minutes'].filter((k) => k in body).map((k) => [k, body[k]])) }; });
+    if (settings.value.auto.enabled) runAuto().catch(() => {});
+    return { ...r, ...(typeof body.text === 'string' ? { names: auto.namesFrom(body.text) } : {}) };
+  },
+  'POST auto-run': async () => { if (!settings.value.auto.enabled) throw new HttpError(400, 'Turn the automatic list on first'); runAuto().catch(() => {}); return {}; },
   'GET cache': async ({ query }) => engine('GET', `/cache?${new URLSearchParams({ q: String(query.q || '').toLowerCase(), limit: String(query.limit || 100) })}`),
 
   // rules, groups, devices
@@ -320,14 +374,16 @@ const routes = {
   'GET device-check': async ({ query, req }) => ({ ...(await engine('GET', `/check?token=${encodeURIComponent(query.token || '')}`)), browser: String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || null }),
 
   // backup, import, reset
-  'GET backup': async () => ({ app: 'home-resolver', version: VERSION, exportedAt: new Date().toISOString(), settings: settings.value, custom: Object.fromEntries(settings.value.blocking.custom.map((c) => [c.id, store.readCustom(c.id)])), dns: Object.fromEntries(settings.value.dnsLists.map((l) => [l.id, store.readDns(l.id)])) }),
+  'GET backup': async () => ({ app: 'home-resolver', version: VERSION, exportedAt: new Date().toISOString(), settings: settings.value, custom: Object.fromEntries(settings.value.blocking.custom.map((c) => [c.id, store.readCustom(c.id)])), dns: Object.fromEntries([...settings.value.dnsLists.map((l) => l.id), 'auto'].map((id) => [id, store.readDns(id)])) }),
   'POST restore': async ({ body }) => {
     if (body.app !== 'home-resolver' || !body.settings) throw new HttpError(400, 'This is not a backup of Home Resolver');
     const next = normalise(body.settings);
     next.blocking.custom = next.blocking.custom.map((c) => saveCustom(c, String((body.custom || {})[c.id] || '')));
     next.blocking.lists = next.blocking.lists.map((l) => (store.has(l.id) ? l : { ...l, format: null, checkedAt: null }));
     next.dnsLists = next.dnsLists.map((l) => { store.writeDns(l.id, String((body.dns || {})[l.id] || '')); return { ...l, updatedAt: new Date().toISOString() }; });
+    store.writeDns('auto', String((body.dns || {}).auto || ''));
     const r = await change(() => next);
+    if (next.auto.enabled) runAuto().catch(() => {});
     const due = listsDue();
     if (due) updateLists(due).catch((e) => console.error(`lists: ${e.message}`));
     return { ...r, downloading: due ? due.ids.length : 0 };
@@ -448,6 +504,8 @@ async function main() {
   const tick = () => { const due = listsDue(); if (due && !updating) updateLists(due).catch((e) => console.error(`lists: ${e.message}`)); };
   setTimeout(tick, 5000);
   setInterval(tick, 10 * 60 * 1000);
+  setTimeout(() => { if (autoDue()) runAuto().catch(() => {}); }, 15000);
+  setInterval(() => { if (autoDue()) runAuto().catch(() => {}); }, 60000);
   setInterval(() => { // a pause that is over leaves no trace in the settings
     const p = settings.value.blocking.pausedUntil;
     if (p && p !== 'forever' && Date.parse(p) < Date.now()) settings.save({ ...settings.value, blocking: { ...settings.value.blocking, pausedUntil: null } });

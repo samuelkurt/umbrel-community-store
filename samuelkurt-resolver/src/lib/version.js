@@ -1,2 +1,2 @@
 'use strict';
-module.exports = { VERSION: '0.4.0' };
+module.exports = { VERSION: '0.5.0' };

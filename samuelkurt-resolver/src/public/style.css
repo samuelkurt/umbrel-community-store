@@ -297,3 +297,5 @@ tr.detail .row { margin-top: 10px; }
 #done .notice { margin: 12px 0 0; }
 #efile + *, .editor details { margin: 8px 0; }
 @media (max-width: 760px) { .answerform { grid-template-columns: 1fr; } }
+td.wide { min-width: 210px; }
+@media (max-width: 760px) { td.wide { min-width: 120px; } }

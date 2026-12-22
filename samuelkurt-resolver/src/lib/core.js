@@ -74,6 +74,18 @@ class Core {
     this.clients.clear();
   }
 
+  // The automatic list. names: { name: { a, aaaa, cnames, at } } or null. Up to maxAge an entry is used straight away;
+  // after that (nobody refreshes it any more) only when a real lookup fails.
+  setAuto(names, maxAge = 0) { this.auto = names ? new Map(Object.entries(names)) : null; this.autoAge = maxAge; }
+  fromAuto(q, p) {
+    // not for groups with DNS servers of their own, nor for programs that check DNSSEC signatures themselves
+    if (!this.auto || p.upstream || (q.type !== TYPES.A && q.type !== TYPES.AAAA)) return null;
+    const e = this.auto.get(q.name);
+    const ips = e && (q.type === TYPES.A ? e.a : e.aaaa);
+    if (!ips || !ips.length) return null;
+    return { ips, cnames: e.cnames || [], fresh: Date.now() - e.at < this.autoAge && !(q.edns && q.edns.dnssec) && !q.flags.cd };
+  }
+
   mayAsk(ip) { return ip === '::1' || ip.startsWith('127.') || this.nets.check(ip); }
 
   // --- who is asking? -------------------------------------------------------------------------------------------
@@ -198,7 +210,14 @@ class Core {
       if (safe) return this.follow(q, [{ name: null, type: 'CNAME', ttl: 300, data: wire.rdata('CNAME', safe) }], safe, c, st, { status: 'local', via: 'Safe search', ref: safe }, true);
     }
 
-    const r = await this.lookup(q, st.profile);
+    const kept = this.fromAuto(q, st.profile);
+    const keep = (status) => ({ status, via: 'Automatic list', info: { addresses: kept.ips, cnames: kept.cnames, minTtl: 60 }, rcode: 0, reply: wire.buildAnswer(q, { answers: kept.ips.map((ip) => ({ name: null, type: q.type, ttl: 60, data: wire.ipBytes(ip) })) }) });
+    let r;
+    if (kept && kept.fresh) r = keep('local');
+    else {
+      try { r = await this.lookup(q, st.profile); } catch (e) { if (!kept) throw e; r = keep('stale'); }
+      if (kept && r.status === 'failed' && r.dnssec !== 2) r = keep('stale'); // forged answers stay refused
+    }
     if (r.info && !allowed && active && this.settings.blocking.cname) {
       for (const target of r.info.cnames) {
         const d = this.matcher.decide(target, type, st.profile);
@@ -342,7 +361,7 @@ class Core {
     return {
       client: { ip, name: c.name, mac: c.mac, groups: c.groups.map((g) => (this.settings.groups.find((x) => x.id === g) || {}).name).filter(Boolean) },
       active: blockingActive(this.settings) && !st.pause, offline: st.offline ? `${st.offline.from}–${st.offline.to}` : null,
-      local: (this.local.records(name) || {}).from || null, zone: (this.zoneFor(name) || {}).server || null, special: (this.special(name) || {}).label || null,
+      local: (this.local.records(name) || {}).from || null, auto: !!(this.auto && this.auto.has(name)), zone: (this.zoneFor(name) || {}).server || null, special: (this.special(name) || {}).label || null,
       decision: this.matcher.decide(name, t, st.profile), reasons: this.matcher.explain(name, wire.typeName(t), st.profile),
       safeSearch: st.profile.safeSearch ? safeSearchTarget(name) : null,
     };

@@ -23,9 +23,14 @@ it does exactly that, without asking anybody.
 - **DNS lists:** many entries as text, as many lists as you like, each with a switch. Write them, paste them or import a
   file. Understood: `wikipedia.org 185.15.58.224`, `wikipedia.org A 185.15.58.224`, `wikipedia.org = 185.15.58.224`,
   output of `dig`, hosts files, tables (CSV), dnsmasq (`address=/…/…`), `*.example.org`, comments with `#`.
+- **Automatic list:** paste names or web addresses (or import a file), and the resolver goes through them, stores where
+  they lead and does so again every 15 minutes to once a day. On request it adds what your devices ask most (top 100 to
+  5,000 from the query log). At most 10,000 names. If a name cannot be looked up, its last known answer stays; if nobody
+  refreshes the list any more, a real lookup goes first and the list only helps out when that fails.
 - **What the resolver remembers:** the answers in the cache; "Keep" makes one an entry of your own.
 
-Order: single entries, then the lists from top to bottom, then everything else. Your answers win over every blocklist. If a
+Order: single entries, then the lists from top to bottom, then blocking, then the automatic list, then a lookup. Your own
+answers win over every blocklist; the automatic list never brings back a blocked name and leaves safe search alone. If a
 name has only an IPv4 address here, devices get no IPv6 address for it, so nothing leads past your answer; mail and other
 records of a name on the internet still come from there. This is separate from the block and allow lists on **Lists**.
 
@@ -66,7 +71,7 @@ Other apps on the Umbrel can reach the panel inside Docker's network without the
 | Groups, clients by IP, network, MAC address, name | ✓ IPv6 addresses of a device are recognised by its MAC address |
 | Pause blocking, blocking modes NULL, IP, NXDOMAIN, NODATA, reason in the answer (EDE) | ✓ plus "refused" |
 | CNAME inspection, Firefox and iCloud Private Relay, designated resolvers | ✓ |
-| Local DNS and CNAME records (single or as lists), conditional forwarding, never forward non-FQDN / private ranges | ✓ plus wildcard, TXT, MX, SRV, PTR |
+| Local DNS and CNAME records (single, as lists, or collected automatically), conditional forwarding, never forward non-FQDN / private ranges | ✓ plus wildcard, TXT, MX, SRV, PTR |
 | Upstream servers, DNSSEC, cache settings, stale answers | ✓ plus own recursion, HTTPS, TLS, four strategies, fallback |
 | DHCP with reservations, IPv6 announcements, rapid commit, only known devices; `dhcp-discover` | ✓ the search also runs before DHCP is switched on |
 | Rate limit, privacy levels 0–3, hide names and devices, EDNS client subnet | ✓ |
@@ -101,7 +106,8 @@ umbrelOS lets only this path through without its login.
 ## Data folder
 
 `settings.json`, `queries.db` (query log), `blocklists/` (lists, ready for the engine), `custom/` (your own block and allow
-lists as you wrote them), `dns/` (your DNS lists), `notices.json`, `tls/` (your certificate), `unbound/` and `dhcp/` (config the engine writes, DHCP leases),
+lists as you wrote them), `dns/` (your DNS lists and the
+automatic list), `notices.json`, `tls/` (your certificate), `unbound/` and `dhcp/` (config the engine writes, DHCP leases),
 `run/` (sockets).
 
 ## Development
@@ -117,7 +123,7 @@ Needs Node 26 (the version in the containers). `engine.js` and `server.js` run o
 ## Verified and not verified
 
 Verified on a Mac with Node 26 and the real Unbound 1.26.3, from the packed archive:
-- 34 automated tests, among them panel and engine as two processes with real sockets.
+- 36 automated tests, among them panel and engine as two processes with real sockets.
 - Recursion, DNSSEC (signed, forged), forwarding to all 16 suggested servers over plain DNS, TLS and HTTPS, a dead server
   first in the list, Unbound killed and started again.
 - Groups, regex, services, safe search, CNAME inspection, schedules, encrypted DNS for devices, time server.
@@ -125,7 +131,7 @@ Verified on a Mac with Node 26 and the real Unbound 1.26.3, from the packed arch
 - Every page in the browser, desktop and phone width, light and dark.
 - Settings written by the real 0.2.0 code are taken over.
 
-Verified on an Umbrel with umbrelOS 2 (check-up report of version 0.3.0): panel, engine and Unbound run, port 53 on IPv4,
+Verified on an Umbrel with umbrelOS 2 (check-up report of version 0.4.0, all tests passed): panel, engine and Unbound run, port 53 on IPv4,
 IPv6 (also link-local) and Tailscale, recursion over UDP and TCP, DNSSEC, a device using it.
 
 Not verified: DHCP with real devices (the config is written from dnsmasq's documentation), encrypted DNS with a real

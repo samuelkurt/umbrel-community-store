@@ -141,6 +141,28 @@ test('your own answers: wikipedia.org in A is 185.15.58.224', async () => {
   assert.deepEqual(free.asked, ['wikipedia.org TXT'], 'mail and text records still come from the internet');
 });
 
+test('automatic list: quick answers, but never past blocking, safe search or a real check', async () => {
+  const now = Date.now(); const e = (a, extra = {}) => ({ a, aaaa: [], cnames: [], at: now, ...extra });
+  const names = { 'site.org': e(['10.0.0.1']), 'ads.com': e(['10.0.0.2']), 'cloaked.org': e(['10.0.0.3'], { cnames: ['x.ads.com'] }), 'www.google.com': e(['10.0.0.4']), 'old.org': e(['10.0.0.5'], { at: now - 1e9 }), 'forged.org': e(['10.0.0.6'], { at: now - 1e9 }) };
+  const zone = { 'site.org A': ['1.1.1.1'], 'site.org AAAA': ['2001:db8::1'], 'old.org A': ['1.1.1.5'], 'forcesafesearch.google.com A': ['216.239.38.120'], 'forged.org A': 'FORGED' };
+  const w = await make({ rules: [{ kind: 'deny', type: 'wildcard', value: 'ads.com', groups: [0] }], records: [{ type: 'CNAME', name: 'my.home.arpa', value: 'site.org' }], groups: [{ ...defaults().groups[0], safeSearch: true }] }, zone);
+  w.core.setAuto(names, 3600e3);
+  const a = await w.ask('site.org');
+  assert.deepEqual([a.text, a.status, a.row.via, w.asked.length], ['10.0.0.1', 'local', 'Automatic list', 0]);
+  assert.equal((await w.ask('site.org', 'AAAA')).text, '2001:db8::1', 'what the list does not know is looked up');
+  assert.equal((await w.ask('site.org', 'A', '192.168.1.9', { dnssec: true })).text, '1.1.1.1', 'programs that check signatures get the signed answer');
+  assert.deepEqual([(await w.ask('ads.com')).status, (await w.ask('cloaked.org')).status], ['rule', 'cname']);
+  assert.match((await w.ask('www.google.com')).text, /216\.239\.38\.120/);
+  assert.match((await w.ask('my.home.arpa')).text, /site\.org 10\.0\.0\.1/, 'an alias of yours that leads there');
+  assert.equal((await w.ask('old.org')).text, '1.1.1.5', 'an old entry only helps out');
+  w.core.cache.clear(); zone['old.org A'] = 'SERVFAIL';
+  const o = await w.ask('old.org');
+  assert.deepEqual([o.text, o.status], ['10.0.0.5', 'stale'], 'when the lookup fails');
+  assert.equal((await w.ask('forged.org')).rcode, 'SERVFAIL', 'but not in place of a forged answer');
+  w.core.setAuto(null);
+  assert.equal((await w.ask('site.org')).text, '1.1.1.1');
+});
+
 test('forged answers are refused, never replaced by a fallback; failures use the last known answer', async () => {
   const zone = { ...Z, 'forged.com A': 'FORGED', 'broken.com A': 'SERVFAIL' };
   const { ask, core } = await make({ upstream: { mode: 'recursive', fallback: true, servers: [{ address: '192.0.2.1' }] } }, zone);
