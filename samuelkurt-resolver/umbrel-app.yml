@@ -1,31 +1,32 @@
 manifestVersion: 1
 id: samuelkurt-resolver
 name: Home Resolver
-tagline: Your own recursive DNS resolver, with DNSSEC and optional blocklists
+tagline: DNS for your whole home, blocks ads and trackers
 icon: https://raw.githubusercontent.com/samuelkurt/umbrel-community-store/main/samuelkurt-resolver/icon.svg
 category: networking
-version: "0.2.0"
+version: "0.3.0"
 port: 3990
 description: >-
-  Runs Unbound on your Umbrel as a recursive DNS resolver for your whole
-  network. It asks the root name servers and each domain's own name servers
-  itself, so no DNS provider (Google, Cloudflare, your internet provider) sees
-  which names your devices look up. Answers are checked with DNSSEC and kept
-  in a cache.
+  Your own DNS server on your Umbrel, for every device at home. It looks names
+  up itself from the root servers, or forwards them encrypted (DNS over HTTPS
+  or TLS) to servers you choose, checks answers with DNSSEC and keeps a cache.
 
 
-  The panel shows the address to enter as DNS server, with setup guides for
-  routers and devices and a check whether the device you are on uses it. It
-  shows how many queries were answered and how many came from the cache, lets
-  you test a name, add local names for devices at home (nas.home.arpa), forward
-  the router's own domain to the router, and choose which networks may use it.
-  Blocklists (StevenBlack, HaGeZi, any URL, or your own block and allow lists)
-  block ads, trackers and malware; pause them, or let single devices skip them.
-  An Activity page shows which device asked for which name.
+  Blocks ads, trackers and harmful sites with lists from the internet, your own
+  lists, single domains and regular expressions. Groups give devices different
+  rules: safe search, blocked services such as TikTok or YouTube, and times
+  without internet.
 
 
-  Setup: enter the Umbrel's address as the only DNS server in your router.
-  The resolver uses port 53, so it cannot run next to Pi-hole or AdGuard Home.
+  The dashboard and the query log show which device asked for what and why
+  something was blocked, with one click to allow or block it. Local names,
+  DHCP, a time server, encrypted DNS for your devices, an API for Home
+  Assistant, backup, and an import from Pi-hole are included.
+
+
+  Setup: open the app and enter the address it shows as the only DNS server in
+  your router. It uses port 53, so it cannot run next to Pi-hole or AdGuard
+  Home. A check-up in the app tests everything and says what to do.
 developer: samuelkurt
 website: https://github.com/samuelkurt/umbrel-community-store
 submitter: samuelkurt
@@ -34,11 +35,12 @@ repo: https://github.com/samuelkurt/umbrel-community-store
 support: https://github.com/samuelkurt/umbrel-community-store/issues
 gallery: []
 releaseNotes: >-
-  0.2.0: your own lists (block or allow, written in the panel or imported from a file), allow lists from the internet,
-  "Your DNS server" with the addresses to use, copy buttons, setup guides (router, Windows, macOS, iPhone, Android, Linux,
-  Tailscale) and a check whether the device you are on uses the resolver; "why is this blocked" with one-click allow;
-  pause blocking; devices that skip blocking; an Activity page (top names, blocked, devices with names); backup and
-  restore. 0.1.0: first release.
+  0.3.0: Fixed: devices that ask over IPv6 were refused, so phones often had no internet with version 0.2. Fixed: slow
+  first lookups got no answer. New DNS engine with what Pi-hole can do: dashboard and searchable query log, groups and
+  devices, regular expressions, privacy levels, rate limit, CNAME inspection, DHCP server, conditional forwarding, Pi-hole
+  import. Also new: forwarding over HTTPS and TLS, safe search, blocked services, times without internet, encrypted DNS
+  for devices, API with tokens, a check-up that tests everything. Your settings and lists from 0.2 are taken over. The
+  query log is now on by default and kept for 30 days on your Umbrel; change it under Settings, Privacy.
 dependencies: []
 path: ""
 defaultUsername: ""

@@ -1,499 +1,421 @@
 'use strict';
-// Home Resolver panel. Runs in host networking next to the Unbound container, bound to 127.0.0.1 only;
-// umbrelOS's app gateway (umbreld, on the host) forwards the app tile to it and puts the Umbrel login in front.
+// Home Resolver, the panel. An ordinary container like Blockhaus Solo's: umbrelOS puts its login in front. It changes the
+// settings, keeps the lists up to date and reads the query log; everything about DNS itself it asks the engine.
 const http = require('node:http');
-const net = require('node:net');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const crypto = require('node:crypto');
-const { Settings, PRESETS, defaults, normalise, customId } = require('./lib/settings');
-const { Resolver } = require('./lib/resolver');
-const { Stats } = require('./lib/stats');
-const { parseStats } = require('./lib/control');
-const { query, TYPES } = require('./lib/dnsquery');
-const blocklists = require('./lib/blocklists');
+const { Settings, normalise, defaults, newId, SCHEMA, blockingActive } = require('./lib/settings');
+const { LISTS, UPSTREAMS, SERVICES } = require('./lib/catalog');
+const lists = require('./lib/lists');
+const { QueryDb, STATUS } = require('./lib/db');
+const { importPihole } = require('./lib/importer');
+const { mobileconfig } = require('./lib/profile');
+const { makeFetch } = require('./lib/fetcher');
 const { normDomain } = require('./lib/validate');
-const activity = require('./lib/activity');
-const { blockingActive, CHECK_ZONE } = require('./lib/confgen');
+const ipc = require('./lib/ipc');
+const wire = require('./lib/wire');
+const { VERSION } = require('./lib/version');
 
-const VERSION = '0.2.0';
-const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data-dev'));
+const DATA = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data-dev'));
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 3991);
-const SOCKET = process.env.CONTROL_SOCKET || path.join(DATA_DIR, 'run', 'control.sock');
-const LOG_FILE = process.env.UNBOUND_LOG || path.join(DATA_DIR, 'log', 'unbound.log');
-const DNS_SERVER = process.env.DNS_SERVER || '127.0.0.1';
-const DNS_PORT = Number(process.env.DNS_PORT || 53);
+const SOCKET = process.env.ENGINE_SOCKET || path.join(DATA, 'run', 'engine.sock');
+const DB_FILE = path.join(DATA, 'queries.db');
+const TLS = path.join(DATA, 'tls');
 const PUBLIC = path.join(__dirname, 'public');
 
-const settings = new Settings(path.join(DATA_DIR, 'settings.json'));
-settings.load();
-const resolver = new Resolver({ dataDir: DATA_DIR, socketPath: SOCKET, logFile: LOG_FILE, settings, dnsPort: DNS_PORT });
-const stats = new Stats(path.join(DATA_DIR, 'stats.json'));
-
-// --- blocklist downloads ------------------------------------------------------------------------------------------
-
-let updating = null;
-function updateLists(opts = {}) {
-  if (!updating) updating = doUpdateLists(opts).finally(() => { updating = null; });
-  return updating;
-}
-
-async function doUpdateLists({ ids = null, force = false } = {}) {
-  const todo = settings.value.blocking.lists.filter((l) => (ids ? ids.includes(l.id) : l.enabled));
-  const meta = new Map();
-  let changed = false;
-  for (const l of todo) {
-    const now = new Date().toISOString();
-    try {
-      const cached = resolver.lists.read(l.id);
-      const r = await blocklists.download(l.url, force || !cached ? {} : { etag: l.etag, lastModified: l.lastModified });
-      if (r.notModified) { meta.set(l.id, { checkedAt: now, error: null }); continue; }
-      const { domains } = blocklists.parse(r.text);
-      const unique = [...new Set(domains)];
-      if (!unique.length) throw new Error('no domain names found in this list');
-      resolver.lists.write(l.id, unique);
-      meta.set(l.id, { count: unique.length, updatedAt: now, checkedAt: now, error: null, etag: r.etag || null, lastModified: r.lastModified || null });
-      changed = true;
-    } catch (e) {
-      meta.set(l.id, { checkedAt: now, error: e.message });
-    }
-  }
-  // the settings may have been edited while downloading: patch only the download fields of lists that still exist
-  const cur = settings.value;
-  settings.save({ ...cur, blocking: { ...cur.blocking, lists: cur.blocking.lists.map((l) => (meta.has(l.id) ? { ...l, ...meta.get(l.id) } : l)) } });
-  resolver.lists.prune(settings.value.blocking.lists.map((l) => l.id));
-  let applied = null;
-  if (changed && settings.value.blocking.enabled) applied = await resolver.apply();
-  return { lists: settings.value.blocking.lists, applied };
-}
-
-function listsDue() {
-  const b = settings.value.blocking;
-  if (!b.enabled) return false;
-  const dayAgo = Date.now() - 24 * 3600 * 1000;
-  return b.lists.some((l) => l.enabled && (!fs.existsSync(resolver.lists.file(l.id)) || (b.autoUpdate && (!l.checkedAt || Date.parse(l.checkedAt) < dayAgo))));
-}
-
-// --- HTTP ---------------------------------------------------------------------------------------------------------
+const settings = new Settings(path.join(DATA, 'settings.json'));
+const store = new lists.ListStore(DATA);
+const engine = (method, p, data, timeout) => ipc.call(SOCKET, method, p, data, timeout);
+const fetchImpl = makeFetch(async (host) => (await engine('GET', `/lookup?host=${encodeURIComponent(host)}`)).addresses);
 
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
+const need = (x, what) => { if (!x) throw new HttpError(404, `${what} is no longer there`); return x; };
 
-function readJson(req, limit = 2 * 1024 * 1024) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let size = 0;
-    req.on('data', (c) => {
-      size += c.length;
-      if (size > limit) { reject(new HttpError(413, 'Too much data')); req.destroy(); return; }
-      chunks.push(c);
-    });
-    req.on('end', () => {
-      if (!size) return resolve({});
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new HttpError(400, 'Not valid JSON')); }
-    });
-    req.on('error', reject);
-  });
-}
+// --- settings --------------------------------------------------------------------------------------------------------------
 
-function send(res, status, body, type = 'application/json; charset=utf-8') {
-  const data = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);
-  res.writeHead(status, { 'content-type': type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'same-origin' });
-  res.end(data);
-}
+const shown = () => ({ ...settings.value, tokens: settings.value.tokens.map(({ hash: _, ...t }) => t) }); // never send token hashes to the page
 
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
-function serveStatic(req, res, pathname) {
-  const rel = pathname === '/' ? 'index.html' : pathname.slice(1);
-  const file = path.join(PUBLIC, path.normalize(rel));
-  if (!file.startsWith(PUBLIC + path.sep) || !MIME[path.extname(file)]) return send(res, 404, 'Not found', 'text/plain');
-  fs.readFile(file, (err, data) => {
-    if (err) return send(res, 404, 'Not found', 'text/plain');
-    res.writeHead(200, { 'content-type': MIME[path.extname(file)], 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff',
-      'content-security-policy': "default-src 'self'; img-src 'self' data: http://*.hr-check.home.arpa https://*.hr-check.home.arpa; style-src 'self'; script-src 'self'; frame-ancestors 'self'" });
-    res.end(data);
-  });
-}
-
-const isTailscale = (ip, iface) => /^tailscale|^ts\d/.test(iface || '') || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip) || /^fd7a:115c:a1e0:/i.test(ip);
-
-// The addresses devices should use as DNS server, home network first, then IPv6, then Tailscale.
-function dnsAddresses(built) {
-  const byIp = new Map(built.addrs.map((a) => [a.address, a]));
-  const out = built.listen.filter((ip) => ip !== '::1').map((ip) => {
-    const a = byIp.get(ip) || { iface: null, family: ip.includes(':') ? 6 : 4 };
-    const kind = isTailscale(ip, a.iface) ? 'tailscale' : a.family === 6 ? 'ipv6' : 'lan';
-    return { address: ip, iface: a.iface, family: a.family, kind };
-  });
-  const rank = { lan: 0, ipv6: 1, tailscale: 2 };
-  return out.sort((x, y) => rank[x.kind] - rank[y.kind]);
-}
-
-async function overview() {
-  const st = await resolver.status();
-  const built = resolver.build();
-  const s = settings.value;
-  const addrs = dnsAddresses(built);
-  return {
-    version: VERSION,
-    unbound: st,
-    stats: stats.summary(),
-    series: stats.series(),
-    listen: built.listen,
-    addresses: addrs,
-    primary: (addrs.find((a) => a.kind === 'lan') || addrs[0] || {}).address || null,
-    ipv6: built.ipv6,
-    blocking: {
-      enabled: s.blocking.enabled, active: blockingActive(s), pausedUntil: s.blocking.pausedUntil, info: built.block,
-      lists: s.blocking.lists.filter((l) => l.enabled).length + s.blocking.custom.filter((c) => c.enabled).length, bypass: s.blocking.bypass.length,
-    },
-    queryLog: s.queryLog,
-    lastApply: resolver.lastApply,
-  };
-}
-
-// Device names for client addresses: reverse lookups through Unbound (local names, the router's domain), kept 10 min.
-const names = new Map();
-async function clientName(ip) {
-  const hit = names.get(ip);
-  if (hit && hit.until > Date.now()) return hit.name;
-  let name = null;
-  try {
-    const r = await query(reverseName(ip), 'PTR', { server: DNS_SERVER, port: DNS_PORT, timeout: 2500 });
-    const ptr = r.answer.find((a) => a.type === 'PTR');
-    if (ptr) name = ptr.data.replace(/\.$/, '');
-  } catch { /* no name */ }
-  names.set(ip, { name, until: Date.now() + 10 * 60 * 1000 });
-  return name;
-}
-async function withNames(ips) {
-  const uniq = [...new Set(ips)].slice(0, 60);
-  const res = await Promise.all(uniq.map(async (ip) => [ip, await clientName(ip)]));
-  return Object.fromEntries(res);
-}
-
-// Change settings and apply them; if Unbound refuses them, the previous settings are saved back.
-async function changeSettings(patch) {
-  const before = settings.value;
-  settings.update(patch);
-  try {
-    return { settings: settings.value, applied: await resolver.apply() };
-  } catch (e) {
-    settings.save(before);
-    throw e;
+// Save, then tell the engine. The engine may be starting; it reads the file anyway when it comes up.
+async function change(fn) {
+  const draft = structuredClone(settings.value);
+  const next = fn(draft) || draft;
+  settings.update(next);
+  process.env.TZ = settings.value.timezone || process.env.HOST_TZ || 'UTC';
+  try { await engine('POST', '/reload', {}, 60000); return { settings: shown() }; } catch (e) {
+    if (e.code !== 'ENGINE_DOWN') throw e;
+    return { settings: shown(), warning: 'Saved. The DNS engine is not running right now and will use it when it starts.' };
   }
 }
 
+// --- lists --------------------------------------------------------------------------------------------------------------------
+
+let updating = null;
+function updateLists(opts) { updating ||= doUpdate(opts).finally(() => { updating = null; }); return updating; }
+async function doUpdate({ ids = null, force = false } = {}) {
+  const todo = settings.value.blocking.lists.filter((l) => (ids ? ids.includes(l.id) : l.enabled));
+  const news = new Map();
+  let changed = false;
+  const one = async (l) => {
+    const now = new Date().toISOString();
+    try {
+      const known = store.has(l.id) && l.format === SCHEMA;
+      const r = await lists.download(l.url, { ...(force || !known ? {} : { etag: l.etag, lastModified: l.lastModified }), fetchImpl });
+      if (r.notModified) { news.set(l.id, { checkedAt: now, error: null }); return; }
+      const p = lists.parse(r.text, l);
+      if (!p.entries.length) throw new Error(/^\s*</.test(r.text) ? 'this is a web page, not a list' : 'no domain names found in this list');
+      store.write(l.id, p.entries);
+      news.set(l.id, { count: p.entries.length, skipped: p.skipped, format: SCHEMA, updatedAt: now, checkedAt: now, error: null, etag: r.etag, lastModified: r.lastModified });
+      changed = true;
+    } catch (e) { news.set(l.id, { checkedAt: now, error: e.message }); }
+  };
+  for (let i = 0; i < todo.length; i += 3) await Promise.all(todo.slice(i, i + 3).map(one));
+  const cur = settings.value; // may have been edited meanwhile: only touch the download fields
+  settings.save({ ...cur, blocking: { ...cur.blocking, lists: cur.blocking.lists.map((l) => (news.has(l.id) ? { ...l, ...news.get(l.id) } : l)) } });
+  store.prune([...settings.value.blocking.lists, ...settings.value.blocking.custom].map((l) => l.id));
+  if (changed) await engine('POST', '/reload', {}, 60000).catch(() => {});
+  return { changed, lists: settings.value.blocking.lists, failed: [...news].filter(([, v]) => v.error).length };
+}
+// New lists at once, the others at the hour you chose, or as soon as possible when that was missed
+function listsDue(now = new Date()) {
+  const b = settings.value.blocking;
+  const on = b.lists.filter((l) => l.enabled);
+  const fresh = on.filter((l) => !(store.has(l.id) && l.format === SCHEMA) && !(l.checkedAt && now - Date.parse(l.checkedAt) < 3600e3));
+  if (fresh.length) return { ids: fresh.map((l) => l.id) };
+  if (b.update === 'off') return null;
+  const [soon, late] = b.update === 'daily' ? [12 * 3600e3, 26 * 3600e3] : [6 * 864e5, 8 * 864e5];
+  const due = on.filter((l) => { const age = now - Date.parse(l.checkedAt || 0); return (age > soon && now.getHours() === b.updateHour) || age > late; });
+  return due.length ? { ids: due.map((l) => l.id) } : null;
+}
+const saveCustom = (l, text) => ({ ...l, ...store.writeCustom(l.id, text, l), samples: undefined, format: SCHEMA, updatedAt: new Date().toISOString() });
+
+// --- query log ------------------------------------------------------------------------------------------------------------------
+
+let db = null; let dbIno = 0;
+async function log(fn, ...args) {
+  if (!settings.value.privacy.database) return (await engine('POST', '/db', { fn, args })).result;
+  let ino = 0;
+  try { ino = fs.statSync(DB_FILE).ino; } catch { throw new HttpError(503, 'There is no query log yet. The DNS engine creates it when it starts.'); }
+  if (!db || ino !== dbIno) { if (db) db.close(); db = new QueryDb(DB_FILE, { readOnly: true }); dbIno = ino; }
+  return db[fn](...args);
+}
+const typed = (rows) => rows.map((r) => ({ ...r, key: wire.typeName(r.key) }));
+let dash = null;
+async function dashboard({ hours = 24, from, to }) {
+  const range = from ? { from: Number(from), to: Number(to) || Date.now() } : { from: Date.now() - Math.min(720, Number(hours) || 24) * 3600e3 };
+  const key = from ? `${range.from}-${range.to}` : `h${hours}`;
+  if (dash && dash.key === key && Date.now() - dash.at < 5000) return dash.value;
+  const span = (range.to || Date.now()) - range.from;
+  const bucket = span <= 2 * 864e5 ? 6e5 : span <= 14 * 864e5 ? 36e5 : 864e5;
+  const p = settings.value.privacy;
+  const [summary, time, clients, domains, blocked, topClients, blockedClients, types, via, by] = [
+    await log('summary', range), await log('overTime', range, bucket), await log('clientsOverTime', range, bucket, 8), await log('top', 'domains', range, 10, p.hideDomains), await log('top', 'blockedDomains', range, 10, p.hideDomains),
+    await log('top', 'clients', range, 10, p.hideClients), await log('top', 'blockedClients', range, 10, p.hideClients), await log('top', 'types', range, 8), await log('top', 'via', range, 8), await log('top', 'blockedBy', range, 10)];
+  const value = { from: range.from, to: range.to || Date.now(), bucket, summary, time, clients, top: { domains, blocked, clients: topClients, blockedClients, types: typed(types), via, by }, level: p.level };
+  dash = { key, at: Date.now(), value };
+  return value;
+}
+function filters(q) {
+  const f = {};
+  for (const k of ['from', 'to', 'before', 'after', 'limit']) if (Number(q[k]) > 0) f[k] = Number(q[k]);
+  for (const k of ['client', 'domain', 'status', 'via']) if (q[k]) f[k] = String(q[k]).slice(0, 260);
+  if (q.type) f.type = wire.TYPES[String(q.type).toUpperCase()] || Number(q.type) || undefined;
+  return f;
+}
+const row = (r) => ({ ...r, status: STATUS[r.status].key, label: STATUS[r.status].label, blocked: !!STATUS[r.status].blocked, type: r.type ? wire.typeName(r.type) : '', rcode: r.rcode === null ? null : wire.rcodeName(r.rcode) });
+
+async function network() {
+  const [n, known, clients] = await Promise.all([engine('GET', '/network'), log('devices').catch(() => []), log('clientList').catch(() => [])]);
+  const byMac = new Map();
+  const at = (mac) => { if (!byMac.has(mac)) byMac.set(mac, { mac, ips: [], name: null, first: null, last: null, queries: 0, asked: null, groups: null, online: false }); return byMac.get(mac); };
+  for (const d of known) Object.assign(at(d.mac), { name: d.name, first: d.first, last: d.last, ips: d.ip ? [d.ip] : [] });
+  for (const x of n.neighbours) { const d = at(x.mac); if (!d.ips.includes(x.ip)) d.ips.push(x.ip); d.name = x.name || d.name; d.groups = x.groups; d.online = true; }
+  for (const l of n.leases) if (l.mac) { const d = at(l.mac); if (!d.ips.includes(l.ip)) d.ips.push(l.ip); d.name ||= l.name; }
+  const rest = [];
+  for (const c of clients) {
+    const d = c.mac ? at(c.mac) : [...byMac.values()].find((x) => x.ips.includes(c.ip));
+    if (d) { if (!d.ips.includes(c.ip)) d.ips.push(c.ip); d.queries += c.queries; d.asked = Math.max(d.asked || 0, c.last); d.name ||= c.name; d.first = Math.min(d.first || c.first, c.first); d.last = Math.max(d.last || 0, c.last); } else rest.push({ mac: null, ips: [c.ip], name: c.name, first: c.first, last: c.last, queries: c.queries, asked: c.last, groups: null, online: false });
+  }
+  const conf = settings.value.clients;
+  const all = [...byMac.values(), ...rest].map((d) => { const c = conf.find((x) => x.match === d.mac || d.ips.includes(x.match) || (d.name && (x.match === d.name || x.match === d.name.split('.')[0]))); return { ...d, name: (c && c.name) || d.name, match: c ? c.match : null, groups: d.groups || (c ? c.groups : [0]), router: n.gateway ? d.ips.includes(n.gateway.ip) : false }; });
+  return { devices: all.sort((a, b) => (b.last || 0) - (a.last || 0)), gateway: n.gateway, leases: n.leases };
+}
+
+// --- searching the lists ----------------------------------------------------------------------------------------------------------
+
+function searchLists(term, max = 200) {
+  const t = term.toLowerCase().trim();
+  if (t.length < 3) throw new HttpError(400, 'Enter at least 3 characters');
+  const b = settings.value.blocking;
+  const out = [];
+  for (const l of [...b.lists, ...b.custom]) {
+    let text; try { text = fs.readFileSync(store.file(l.id), 'latin1'); } catch { continue; }
+    const hits = []; let n = 0;
+    for (let i = text.indexOf(t); i !== -1;) {
+      const from = text.lastIndexOf('\n', i) + 1; const to = text.indexOf('\n', i);
+      n++;
+      if (hits.length < 50) hits.push(text.slice(from, to));
+      i = text.indexOf(t, to === -1 ? text.length : to);
+    }
+    if (n) out.push({ id: l.id, name: l.name, kind: l.kind, enabled: l.enabled, count: n, hits });
+    if (out.reduce((a, x) => a + x.hits.length, 0) >= max) break;
+  }
+  const rules = settings.value.rules.filter((r) => r.value.includes(t) || (r.type === 'regex' && normDomain(t) && (() => { try { return require('./lib/validate').parseRegex(r.value).re.test(t); } catch { return false; } })()));
+  return { term: t, lists: out, rules };
+}
+
+// --- the API the panel's pages use ---------------------------------------------------------------------------------------------------
+
+const EDITABLE = ['timezone', 'listen', 'access', 'upstream', 'ipv6', 'cache', 'rebindProtection', 'rebindExceptions', 'domain', 'domainNeeded', 'bogusPriv', 'ecs', 'routerNames', 'records', 'forwardZones', 'special', 'rateLimit', 'privacy', 'encrypted', 'dhcp', 'ntp'];
+const listBody = (b, old = {}) => { const o = { ...old }; for (const k of ['name', 'kind', 'enabled', 'subdomains', 'groups', 'comment']) if (k in b) o[k] = b[k]; return o; };
+
 const routes = {
-  'GET /api/overview': async () => overview(),
+  'GET state': async () => { const s = await engine('GET', '/state'); return { ...s, updating: !!updating, lists: settings.value.blocking.lists.concat(settings.value.blocking.custom).filter((l) => l.enabled).length, listErrors: settings.value.blocking.lists.filter((l) => l.enabled && l.error).map((l) => ({ name: l.name, error: l.error })), upstream: settings.value.upstream.mode, timezoneSet: !!settings.value.timezone, privacy: settings.value.privacy }; },
+  'GET settings': async () => ({ settings: shown(), catalog: { lists: LISTS, upstreams: UPSTREAMS, services: Object.entries(SERVICES).map(([id, s]) => ({ id, name: s.name })) }, defaults: defaults(), updating: !!updating, tls: tlsInfo() }),
+  'PUT settings': async ({ body }) => change((s) => {
+    for (const k of EDITABLE) if (k in body) s[k] = body[k];
+    if (body.blocking) for (const k of ['enabled', 'answer', 'ip4', 'ip6', 'ttl', 'ede', 'cname', 'update', 'updateHour']) if (k in body.blocking) s.blocking[k] = body.blocking[k];
+  }),
 
-  'GET /api/settings': async () => {
-    const built = resolver.build();
-    return { settings: settings.value, addresses: built.addrs, listen: built.listen, ipv6: built.ipv6, block: built.block, presets: PRESETS, defaults: defaults() };
+  'POST pause': async ({ body }) => change((s) => {
+    const m = body.minutes;
+    s.blocking.pausedUntil = m === 'forever' ? 'forever' : Number(m) > 0 ? new Date(Date.now() + Math.min(Number(m), 10080) * 60000).toISOString() : null;
+    if (!m) s.blocking.enabled = true;
+  }),
+
+  // lists from the internet
+  'POST lists': async ({ body }) => {
+    const r = await change((s) => { for (const url of String(body.url || '').split(/\s+/).filter(Boolean)) s.blocking.lists.push({ ...listBody(body), url, name: body.name }); if (!String(body.url || '').trim()) throw new HttpError(400, 'Enter the address of the list'); });
+    const due = listsDue();
+    if (due) r.update = await updateLists(due);
+    return { ...r, settings: shown() };
   },
-
-  'PUT /api/settings': async (req) => {
-    const body = await readJson(req);
-    const allowed = ['listen', 'allow', 'ipv6', 'cache', 'prefetch', 'serveExpired', 'rebindProtection', 'rebindExceptions', 'queryLog', 'localNames', 'forwardZones'];
-    const patch = {};
-    for (const k of allowed) if (k in body) patch[k] = body[k];
-    return changeSettings(patch);
+  'PUT lists/:id': async ({ body, id }) => {
+    const before = need(settings.value.blocking.lists.find((l) => l.id === id), 'The list');
+    const r = await change((s) => { s.blocking.lists = s.blocking.lists.map((l) => (l.id === id ? listBody(body, l) : l)); });
+    const now = settings.value.blocking.lists.find((l) => l.id === id);
+    if (now.enabled && (!store.has(id) || now.subdomains !== before.subdomains)) r.update = await updateLists({ ids: [id], force: true });
+    return { ...r, settings: shown() };
   },
+  'DELETE lists/:id': async ({ id }) => { const r = await change((s) => { s.blocking.lists = s.blocking.lists.filter((l) => l.id !== id); }); store.remove(id); return r; },
+  'POST lists-update': async ({ body }) => updateLists({ ids: Array.isArray(body.ids) ? body.ids : null, force: !!body.force }),
+  'GET lists-search': async ({ query }) => searchLists(String(query.q || '')),
 
-  'PUT /api/blocking': async (req) => {
-    const body = await readJson(req);
-    const cur = settings.value.blocking;
-    const next = { ...cur };
-    for (const k of ['enabled', 'answer', 'autoUpdate', 'bypass']) if (k in body) next[k] = body[k];
-    if (Array.isArray(body.lists)) {
-      // keep download data of lists that stay
-      const byUrl = new Map(cur.lists.map((l) => [l.url, l]));
-      next.lists = body.lists.map((l) => {
-        let url = l && l.url;
-        try { url = new URL(String(url).trim()).href; } catch { /* settings.js reports it */ }
-        return { ...(byUrl.get(url) || {}), url, name: l.name, kind: l.kind, enabled: l.enabled !== false };
-      });
-    }
-    if (Array.isArray(body.custom)) {
-      // only name, kind and on/off here; the entries have their own call
-      const byId = new Map(cur.custom.map((c) => [c.id, c]));
-      next.custom = body.custom.filter((c) => c && byId.has(c.id)).map((c) => ({ ...byId.get(c.id), name: c.name, kind: c.kind, enabled: c.enabled !== false }));
-    }
-    const result = await changeSettings({ blocking: next });
-    // lists that are on but were never downloaded: fetch them now, then apply again
-    const missing = settings.value.blocking.lists.filter((l) => l.enabled && !fs.existsSync(resolver.lists.file(l.id))).map((l) => l.id);
-    if (settings.value.blocking.enabled && missing.length) result.download = await updateLists({ ids: missing });
-    result.settings = settings.value;
-    return result;
+  // your own lists
+  'POST custom': async ({ body }) => {
+    if (!String(body.name || '').trim()) throw new HttpError(400, 'Give the list a name');
+    const l = saveCustom({ ...listBody(body), id: newId('c') }, String(body.text || ''));
+    try { return { ...(await change((s) => { s.blocking.custom.push(l); })), id: l.id }; } catch (e) { store.remove(l.id); throw e; }
   },
-
-  // --- your own lists ---
-  'POST /api/custom': async (req) => {
-    const body = await readJson(req, 32 * 1024 * 1024);
-    const id = customId();
-    const text = typeof body.text === 'string' ? body.text : '';
-    resolver.writeCustom(id, text);
-    const count = blocklists.parse(text).domains.length;
-    const cur = settings.value.blocking;
-    try {
-      const r = await changeSettings({ blocking: { ...cur, custom: [...cur.custom, { id, name: body.name, kind: body.kind, enabled: body.enabled !== false, count, updatedAt: new Date().toISOString() }] } });
-      return { ...r, id };
-    } catch (e) { resolver.removeCustom(id); throw e; }
+  'GET custom/:id': async ({ id }) => { const l = need(settings.value.blocking.custom.find((c) => c.id === id), 'The list'); const text = store.readCustom(id); return { ...l, text, samples: lists.parse(text, l).samples }; },
+  'PUT custom/:id': async ({ body, id }) => {
+    const old = need(settings.value.blocking.custom.find((c) => c.id === id), 'The list');
+    const text = store.readCustom(id);
+    let l = listBody(body, old);
+    if (typeof body.text === 'string' || l.subdomains !== old.subdomains) l = saveCustom(l, typeof body.text === 'string' ? body.text : text);
+    try { return await change((s) => { s.blocking.custom = s.blocking.custom.map((c) => (c.id === id ? l : c)); }); } catch (e) { store.writeCustom(id, text, old); throw e; }
   },
+  'DELETE custom/:id': async ({ id }) => { const r = await change((s) => { s.blocking.custom = s.blocking.custom.filter((c) => c.id !== id); }); store.remove(id); return r; },
 
-  'GET /api/custom/:id': async (req, id) => {
-    const meta = settings.value.blocking.custom.find((c) => c.id === id);
-    if (!meta) throw new HttpError(404, 'No such list');
-    const text = resolver.readCustom(id);
-    const p = blocklists.parse(text);
-    return { ...meta, text, count: p.domains.length, skipped: p.skipped };
-  },
-
-  'PUT /api/custom/:id': async (req, id) => {
-    const body = await readJson(req, 32 * 1024 * 1024);
-    const cur = settings.value.blocking;
-    const meta = cur.custom.find((c) => c.id === id);
-    if (!meta) throw new HttpError(404, 'No such list');
-    const before = resolver.readCustom(id);
-    const next = { ...meta };
-    for (const k of ['name', 'kind', 'enabled']) if (k in body) next[k] = body[k];
-    if (typeof body.text === 'string') {
-      resolver.writeCustom(id, body.text);
-      next.count = blocklists.parse(body.text).domains.length;
-      next.updatedAt = new Date().toISOString();
-    }
-    try {
-      return await changeSettings({ blocking: { ...cur, custom: cur.custom.map((c) => (c.id === id ? next : c)) } });
-    } catch (e) { resolver.writeCustom(id, before); throw e; }
-  },
-
-  'DELETE /api/custom/:id': async (req, id) => {
-    const cur = settings.value.blocking;
-    if (!cur.custom.some((c) => c.id === id)) throw new HttpError(404, 'No such list');
-    const r = await changeSettings({ blocking: { ...cur, custom: cur.custom.filter((c) => c.id !== id) } });
-    resolver.removeCustom(id);
+  // rules, groups, devices
+  'POST rules': async ({ body }) => change((s) => {
+    const values = (body.type === 'regex' ? String(body.value || '').split(/\r?\n/) : String(body.value || '').split(/[\s,]+/)).map((v) => v.trim()).filter(Boolean);
+    if (!values.length) throw new HttpError(400, body.type === 'regex' ? 'Enter an expression' : 'Enter a domain');
+    for (const value of values) s.rules.push({ id: newId('r'), kind: body.kind, type: body.type, value, comment: body.comment, groups: body.groups || [0], enabled: true });
+  }),
+  'PUT rules/:id': async ({ body, id }) => change((s) => { const r = need(s.rules.find((x) => x.id === id), 'The rule'); for (const k of ['kind', 'type', 'value', 'comment', 'groups', 'enabled']) if (k in body) r[k] = body[k]; }),
+  'DELETE rules/:id': async ({ id }) => change((s) => { s.rules = s.rules.filter((r) => r.id !== id); }),
+  // "allow" or "block" from the query log and the test page; an opposite rule for the same name goes
+  'POST quick': async ({ body }) => {
+    const name = normDomain(String(body.name || ''), { allowSingleLabel: true });
+    if (!name) throw new HttpError(400, 'Not a domain name');
+    const kind = body.kind === 'allow' ? 'allow' : 'deny';
+    const type = body.wildcard ? 'wildcard' : 'exact';
+    const r = await change((s) => {
+      s.rules = s.rules.filter((x) => !(x.type !== 'regex' && x.value === name && (x.kind !== kind || x.type === type)));
+      s.rules.push({ id: newId('r'), kind, type, value: name, comment: String(body.comment || ''), groups: Array.isArray(body.groups) && body.groups.length ? body.groups : s.groups.map((g) => g.id), enabled: true });
+    });
+    // does it really work? A wider allow rule, for example, wins over a block
+    const e = await engine('POST', '/explain', { name, type: 'A', client: body.client }).catch(() => null);
+    const d = e && e.decision;
+    if (d && d.action !== (kind === 'allow' ? 'allow' : 'block')) r.warning = `Saved, but ${name} is still ${d.action === 'allow' ? 'allowed' : 'blocked'} by ${d.source === 'list' ? 'the list' : 'the rule'} "${d.rule}". Remove that one first (Domains).`;
     return r;
   },
+  'POST groups': async ({ body }) => change((s) => { s.groups.push({ ...body, id: Math.max(...s.groups.map((g) => g.id)) + 1 }); }),
+  'PUT groups/:id': async ({ body, id }) => change((s) => { const g = need(s.groups.find((x) => x.id === Number(id)), 'The group'); for (const k of ['name', 'enabled', 'comment', 'safeSearch', 'services', 'schedule', 'upstream']) if (k in body) g[k] = body[k]; }),
+  'DELETE groups/:id': async ({ id }) => change((s) => {
+    const n = Number(id);
+    if (n === 0) throw new HttpError(400, 'The default group cannot be deleted');
+    s.groups = s.groups.filter((g) => g.id !== n);
+    for (const x of [...s.rules, ...s.clients, ...s.blocking.lists, ...s.blocking.custom]) x.groups = x.groups.filter((g) => g !== n);
+    s.clients = s.clients.map((c) => (c.groups.length ? c : { ...c, groups: [0] }));
+  }),
+  'POST clients': async ({ body }) => change((s) => {
+    const c = { match: body.match, name: body.name, comment: body.comment, groups: Array.isArray(body.groups) ? body.groups : [0] };
+    s.clients = s.clients.filter((x) => x.match !== (body.old || String(body.match || '').toLowerCase().trim()));
+    s.clients.push(c);
+  }),
+  'POST clients-remove': async ({ body }) => change((s) => { s.clients = s.clients.filter((c) => c.match !== body.match); }),
+  'GET network': network,
 
-  // "Always allow this name", from the test page: goes into your own allowlist (made when missing)
-  'POST /api/allow-name': async (req) => {
-    const body = await readJson(req);
-    const n = normDomain(String(body.name || ''));
-    if (!n) throw new HttpError(400, 'Not a domain name');
-    const cur = settings.value.blocking;
-    let list = cur.custom.find((c) => c.kind === 'allow' && c.name === 'Allowed from the panel');
-    let custom = cur.custom;
-    if (!list) {
-      list = { id: customId(), name: 'Allowed from the panel', kind: 'allow', enabled: true, count: 0 };
-      custom = [...custom, list];
-    }
-    const text = resolver.readCustom(list.id);
-    const has = text.split('\n').map((l) => l.trim()).includes(n);
-    const newText = has ? text : `${text.replace(/\n*$/, '')}${text.trim() ? '\n' : ''}${n}\n`;
-    resolver.writeCustom(list.id, newText);
-    const updated = { ...list, enabled: true, count: blocklists.parse(newText).domains.length, updatedAt: new Date().toISOString() };
-    try {
-      return await changeSettings({ blocking: { ...cur, custom: custom.map((c) => (c.id === list.id ? updated : c)) } });
-    } catch (e) { resolver.writeCustom(list.id, text); throw e; }
-  },
+  // log and numbers
+  'GET dashboard': async ({ query }) => dashboard(query),
+  'GET queries': async ({ query }) => { await engine('POST', '/db/flush', {}).catch(() => {}); return { rows: (await log('search', filters(query))).map(row), statuses: STATUS.filter(Boolean).map(({ key, label, blocked }) => ({ key, label, blocked: !!blocked })) }; },
+  'POST log-clear': async () => { dash = null; await engine('POST', '/db/clear', {}); return {}; },
 
-  'POST /api/blocking/pause': async (req) => {
-    const body = await readJson(req);
-    const minutes = Number(body.minutes);
-    if (!Number.isFinite(minutes) || minutes < 0 || minutes > 24 * 60) throw new HttpError(400, 'Pause for 0 to 1440 minutes');
-    const until = minutes ? new Date(Date.now() + minutes * 60000).toISOString() : null;
-    const r = await changeSettings({ blocking: { ...settings.value.blocking, pausedUntil: until } });
-    schedulePauseEnd();
-    return r;
-  },
-
-  'POST /api/blocking/update': async (req) => {
-    const body = await readJson(req);
-    const ids = Array.isArray(body.ids) ? body.ids : null;
-    return updateLists({ ids, force: !!body.force });
-  },
-
-  'POST /api/test': async (req) => {
-    const body = await readJson(req);
+  // tools
+  'POST test': async ({ body }) => {
     const type = String(body.type || 'A').toUpperCase();
-    if (!TYPES[type]) throw new HttpError(400, `Unknown record type ${type}`);
+    if (!wire.TYPES[type]) throw new HttpError(400, `Unknown record type ${type}`);
     let name = String(body.name || '').trim();
-    if (type === 'PTR' && net.isIP(name)) name = reverseName(name);
+    if (/^[\d.]+$|:/.test(name) && require('node:net').isIP(name)) name = wire.reverseName(name);
+    try { name = /^https?:/.test(name) ? new URL(name).hostname : name; } catch { /* checked next */ }
     const n = normDomain(name, { allowSingleLabel: true });
-    if (!n) throw new HttpError(400, 'Enter a domain name like example.com');
-    let r;
-    try { r = await query(n, type, { server: DNS_SERVER, port: DNS_PORT }); } catch (e) { throw new HttpError(502, e.message); }
-    // which of your lists block or allow this name
-    const lists = settings.value.blocking.enabled ? resolver.explain(n) : null;
-    return { name: n, type, ...r, lists };
+    if (!n) throw new HttpError(400, 'Enter a name like example.com');
+    return { name: n, type: name.endsWith('.arpa') && body.type !== 'PTR' ? 'PTR' : type, ...(await engine('POST', '/ask', { name: n, type: name.endsWith('.arpa') && !body.type ? 'PTR' : type, client: body.client || '127.0.0.1' }, 40000)) };
   },
+  'POST selftest': async () => engine('POST', '/selftest', {}, 60000),
+  'POST flush': async () => engine('POST', '/flush', {}),
+  'POST notices-clear': async ({ body }) => engine('POST', '/notices/clear', { id: body.id }),
+  'POST dhcp-probe': async () => engine('POST', '/dhcp/probe', {}, 20000),
+  'POST device-check': async () => ({ token: `t${crypto.randomBytes(8).toString('hex')}`, ...(await engine('GET', '/check-zone')) }),
+  'GET device-check': async ({ query, req }) => ({ ...(await engine('GET', `/check?token=${encodeURIComponent(query.token || '')}`)), browser: String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || null }),
 
-  'POST /api/dnssec-check': async () => {
-    // A correctly signed domain must come back with AD set; a deliberately broken one must fail with SERVFAIL.
-    // The broken one takes Unbound 10 s or more the first time: it tries every name server before it gives up.
-    const run = async (name) => { try { return await query(name, 'A', { server: DNS_SERVER, port: DNS_PORT, timeout: 30000 }); } catch (e) { return { error: e.message }; } };
-    const [good, bad] = await Promise.all([run('nlnetlabs.nl'), run('dnssec-failed.org')]);
-    const goodOk = good.rcode === 'NOERROR' && good.flags && good.flags.ad;
-    const badOk = bad.rcode === 'SERVFAIL';
-    return { ok: !!(goodOk && badOk), good: { name: 'nlnetlabs.nl', ok: !!goodOk, rcode: good.rcode, ad: good.flags && good.flags.ad, error: good.error },
-      bad: { name: 'dnssec-failed.org', ok: badOk, rcode: bad.rcode, error: bad.error } };
+  // backup, import, reset
+  'GET backup': async () => ({ app: 'home-resolver', version: VERSION, exportedAt: new Date().toISOString(), settings: settings.value, custom: Object.fromEntries(settings.value.blocking.custom.map((c) => [c.id, store.readCustom(c.id)])) }),
+  'POST restore': async ({ body }) => {
+    if (body.app !== 'home-resolver' || !body.settings) throw new HttpError(400, 'This is not a backup of Home Resolver');
+    const next = normalise(body.settings);
+    next.blocking.custom = next.blocking.custom.map((c) => saveCustom(c, String((body.custom || {})[c.id] || '')));
+    next.blocking.lists = next.blocking.lists.map((l) => (store.has(l.id) ? l : { ...l, format: null, checkedAt: null }));
+    const r = await change(() => next);
+    const due = listsDue();
+    if (due) updateLists(due).catch((e) => console.error(`lists: ${e.message}`));
+    return { ...r, downloading: due ? due.ids.length : 0 };
   },
-
-  'POST /api/flush': async () => { await resolver.flushCache(); return { ok: true }; },
-  'POST /api/restart': async () => ({ ok: true, unbound: await resolver.restart() }),
-  'POST /api/apply': async () => resolver.apply({ force: true }),
-
-  'POST /api/reset': async () => {
-    // keep the lists (switched off) and their contents
-    const cur = settings.value.blocking;
-    const d = defaults();
-    d.blocking.lists = cur.lists.map((l) => ({ ...l, enabled: false }));
-    d.blocking.custom = cur.custom.map((c) => ({ ...c, enabled: false }));
-    const before = settings.value;
-    settings.save(d);
-    try { return { settings: settings.value, applied: await resolver.apply() }; } catch (e) { settings.save(before); throw e; }
+  'POST import': async ({ raw }) => {
+    const { settings: next, report } = importPihole(raw, settings.value);
+    const r = await change(() => normalise(next));
+    const due = listsDue();
+    if (due) updateLists(due).catch((e) => console.error(`lists: ${e.message}`));
+    return { ...r, report };
   },
+  'POST reset': async () => change(() => { const d = defaults(); const b = settings.value.blocking; const off = (l) => ({ ...l, enabled: false, groups: [0] }); return { ...d, timezone: settings.value.timezone, blocking: { ...d.blocking, lists: b.lists.map(off), custom: b.custom.map(off) } }; }),
 
-  // --- is this device using the resolver? ---
-  // The page makes the browser look up <token>.hr-check.home.arpa; Unbound logs who asked (an "inform" zone).
-  'POST /api/device-check': async () => ({ token: `t${crypto.randomBytes(8).toString('hex')}`, zone: CHECK_ZONE }),
-  'GET /api/device-check': async (req) => {
-    const token = new URL(req.url, 'http://x').searchParams.get('token') || '';
-    if (!/^t[a-f0-9]{16}$/.test(token)) throw new HttpError(400, 'Bad token');
-    const hit = activity.findCheck(resolver.logTail(256 * 1024), token, CHECK_ZONE);
-    const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || null;
-    if (!hit) return { seen: false, browser: fwd };
-    return { seen: true, client: hit.client, name: await clientName(hit.client), browser: fwd };
+  // encrypted DNS and access from outside the panel
+  'PUT tls': async ({ body }) => {
+    const cert = String(body.cert || '').trim(); const key = String(body.key || '').trim();
+    let x; try { x = new crypto.X509Certificate(cert); } catch { throw new HttpError(400, 'The certificate is not readable. It starts with -----BEGIN CERTIFICATE-----'); }
+    let k; try { k = crypto.createPrivateKey(key); } catch { throw new HttpError(400, 'The private key is not readable (or it has a password). It starts with -----BEGIN PRIVATE KEY-----'); }
+    if (!x.checkPrivateKey(k)) throw new HttpError(400, 'Certificate and private key do not belong together');
+    if (Date.parse(x.validTo) < Date.now()) throw new HttpError(400, `The certificate expired on ${x.validTo}`);
+    lists.writeFile(path.join(TLS, 'cert.pem'), `${cert}\n`); lists.writeFile(path.join(TLS, 'key.pem'), `${key}\n`); fs.chmodSync(path.join(TLS, 'key.pem'), 0o600);
+    const name = (x.subjectAltName || '').split(',').map((v) => v.trim()).filter((v) => v.startsWith('DNS:')).map((v) => v.slice(4)).find((v) => !v.startsWith('*'));
+    const r = await change((s) => { if (name && !s.encrypted.hostname) s.encrypted.hostname = name; });
+    return { ...r, tls: tlsInfo() };
   },
-
-  // --- activity (needs the query log) ---
-  'GET /api/activity': async () => {
-    const text = resolver.logTail(4 * 1024 * 1024);
-    const sum = activity.summary(text);
-    const queries = settings.value.queryLog ? activity.recent(text, 200) : [];
-    const ns = await withNames([...sum.topClients.map((c) => c.key), ...queries.map((q) => q.client)]);
-    return { queryLog: settings.value.queryLog, summary: sum, queries, names: ns };
-  },
-
-  // --- backup ---
-  'GET /api/backup': async () => {
-    const s = settings.value;
-    const custom = Object.fromEntries(s.blocking.custom.map((c) => [c.id, resolver.readCustom(c.id)]));
-    return { app: 'home-resolver', version: VERSION, exportedAt: new Date().toISOString(), settings: s, custom };
-  },
-  'POST /api/restore': async (req) => {
-    const body = await readJson(req, 64 * 1024 * 1024);
-    if (!body || body.app !== 'home-resolver' || !body.settings) throw new HttpError(400, 'This is not a Home Resolver backup');
-    const next = normalise(body.settings, { strict: true });
-    const before = settings.value;
-    const oldTexts = Object.fromEntries(before.blocking.custom.map((c) => [c.id, resolver.readCustom(c.id)]));
-    for (const c of next.blocking.custom) resolver.writeCustom(c.id, typeof body.custom?.[c.id] === 'string' ? body.custom[c.id] : '');
-    settings.save(next);
-    try {
-      const applied = await resolver.apply();
-      // your own lists that are not in the backup are gone now
-      for (const c of before.blocking.custom) if (!next.blocking.custom.some((x) => x.id === c.id)) resolver.removeCustom(c.id);
-      const missing = next.blocking.lists.filter((l) => l.enabled && !fs.existsSync(resolver.lists.file(l.id))).map((l) => l.id);
-      if (next.blocking.enabled && missing.length) updateLists({ ids: missing }).catch((e) => console.error(`blocklists: ${e.message}`));
-      return { settings: settings.value, applied, downloading: missing.length };
-    } catch (e) {
-      settings.save(before);
-      for (const [id, t] of Object.entries(oldTexts)) resolver.writeCustom(id, t);
-      throw e;
-    }
-  },
-
-  'GET /api/log': async () => ({ log: resolver.logTail(48 * 1024) }),
+  'DELETE tls': async () => { fs.rmSync(TLS, { recursive: true, force: true }); return change((s) => { s.encrypted.dot = false; s.encrypted.doh = false; }); },
+  'POST tokens': async ({ body }) => { const secret = `hr_${crypto.randomBytes(24).toString('base64url')}`; const r = await change((s) => { s.tokens.push({ id: newId('t'), name: body.name, write: !!body.write, hash: hash(secret), createdAt: new Date().toISOString() }); }); return { ...r, secret }; },
+  'DELETE tokens/:id': async ({ id }) => change((s) => { s.tokens = s.tokens.filter((t) => t.id !== id); }),
 };
+const hash = (s) => crypto.createHash('sha256').update(s).digest('hex');
+function tlsInfo() { try { const x = new crypto.X509Certificate(fs.readFileSync(path.join(TLS, 'cert.pem'))); return { names: x.subjectAltName || x.subject, until: new Date(x.validTo).toISOString(), issuer: x.issuer.split('\n').pop() }; } catch { return null; } }
 
-function reverseName(ip) {
-  if (!ip.includes(':')) return ip.split('.').reverse().join('.') + '.in-addr.arpa';
-  const [head, tail = ''] = ip.split('::');
-  const h = head ? head.split(':') : [];
-  const t = tail ? tail.split(':') : [];
-  const groups = ip.includes('::') ? [...h, ...Array(8 - h.length - t.length).fill('0'), ...t] : h;
-  return groups.map((g) => g.padStart(4, '0')).join('').split('').reverse().join('.') + '.ip6.arpa';
+// --- /api/v1: for Home Assistant and scripts, with a token. umbrelOS lets this path through without its login. ---------------------------
+
+const v1 = {
+  'GET status': async () => { const s = settings.value; return { version: VERSION, blocking: blockingActive(s), paused_until: s.blocking.pausedUntil, blocked_names: (await engine('GET', '/state')).size.block }; },
+  'GET summary': async ({ query }) => { const d = await dashboard(query); const s = d.summary; return { queries: s.total, blocked: s.blocked, blocked_percent: s.total ? Math.round((s.blocked / s.total) * 1000) / 10 : 0, cached: s.cached, clients: s.clients, domains: s.domains, top_domains: d.top.domains, top_blocked: d.top.blocked, top_clients: d.top.clients }; },
+  'GET queries': async ({ query }) => ({ queries: (await log('search', filters(query))).map(row) }),
+  'POST blocking': async ({ body }) => { await routes['POST pause']({ body: { minutes: body.enabled === false ? body.minutes || 'forever' : 0 } }); return v1['GET status'](); },
+  'GET metrics': async () => {
+    const st = await engine('GET', '/state');
+    const m = [['queries_total', 'counter', st.stats.queries], ['blocked_total', 'counter', st.stats.blocked], ['cached_total', 'counter', st.stats.cached], ['blocked_names', 'gauge', st.size.block], ['cache_entries', 'gauge', st.cache.size], ['blocking', 'gauge', st.blocking.active ? 1 : 0], ['unbound_up', 'gauge', st.unbound.running ? 1 : 0]];
+    return m.map(([n, t, v]) => `# TYPE home_resolver_${n} ${t}\nhome_resolver_${n} ${v}\n`).join('');
+  },
+};
+function authorise(req, write) {
+  const secret = /^Bearer (\S+)$/.exec(req.headers.authorization || '');
+  const h = secret && Buffer.from(hash(secret[1]));
+  const t = h && settings.value.tokens.find((x) => crypto.timingSafeEqual(Buffer.from(x.hash), h));
+  if (!t) throw new HttpError(401, 'Send a token from Settings, API: "Authorization: Bearer hr_..."');
+  if (write && !t.write) throw new HttpError(403, 'This token may only read');
+}
+
+// --- HTTP ---------------------------------------------------------------------------------------------------------------------------------
+
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
+const HEAD = { 'x-content-type-options': 'nosniff', 'referrer-policy': 'same-origin' };
+const CSP = "default-src 'self'; img-src 'self' data: http://*.hr-check.home.arpa https://*.hr-check.home.arpa; style-src 'self'; script-src 'self'; frame-ancestors 'self'";
+function serveStatic(res, pathname) {
+  const file = path.join(PUBLIC, path.normalize(pathname === '/' ? 'index.html' : pathname.slice(1)));
+  const type = MIME[path.extname(file)];
+  if (!file.startsWith(PUBLIC + path.sep) || !type) { res.writeHead(404, HEAD); res.end('Not found'); return; }
+  fs.readFile(file, (e, data) => { if (e) { res.writeHead(404, HEAD); res.end('Not found'); return; } res.writeHead(200, { ...HEAD, 'content-type': type, 'cache-control': 'no-cache', 'content-security-policy': CSP }); res.end(data); });
+}
+function rawBody(req, limit) {
+  return new Promise((resolve, reject) => { const c = []; let n = 0; req.on('data', (x) => { n += x.length; if (n > limit) { reject(new HttpError(413, 'The file is too large')); req.destroy(); } else c.push(x); }); req.on('end', () => resolve(Buffer.concat(c))); req.on('error', reject); });
+}
+function find(table, method, p) {
+  if (table[`${method} ${p}`]) return { fn: table[`${method} ${p}`] };
+  const m = /^([a-z-]+)\/([A-Za-z0-9]+)$/.exec(p);
+  return m && table[`${method} ${m[1]}/:id`] ? { fn: table[`${method} ${m[1]}/:id`], id: m[2] } : null;
 }
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
-    if (url.pathname.startsWith('/api/')) {
-      // A page on another site cannot send this header without a CORS preflight, which we never allow.
-      if (req.method !== 'GET' && req.headers['x-resolver'] !== '1') throw new HttpError(403, 'Missing request header');
-      let handler = routes[`${req.method} ${url.pathname}`];
-      let param;
-      const m = /^\/api\/custom\/(c[a-f0-9]{11})$/.exec(url.pathname);
-      if (!handler && m) { handler = routes[`${req.method} /api/custom/:id`]; param = m[1]; }
-      if (!handler) throw new HttpError(404, 'Unknown API call');
-      return send(res, 200, await handler(req, param));
+    // umbrelOS lets /api/v1/ through without its login. "/api/v1/../settings" would match that rule too, so a path that
+    // is not already in its plain form is refused.
+    if (url.pathname !== req.url.split('?')[0] || /%2e|%2f|%5c|\/\//i.test(url.pathname)) throw new HttpError(400, 'Bad path');
+    if (url.pathname === '/profile.mobileconfig') {
+      const e = settings.value.encrypted;
+      const proto = url.searchParams.get('proto') === 'dot' ? 'dot' : 'doh';
+      if (!e.hostname) throw new HttpError(400, 'Enter the host name of your certificate first (Settings, Encrypted DNS)');
+      res.writeHead(200, { ...HEAD, 'content-type': 'application/x-apple-aspen-config', 'content-disposition': `attachment; filename="home-resolver-${proto}.mobileconfig"` });
+      res.end(mobileconfig({ hostname: e.hostname, proto, port: proto === 'doh' ? e.dohPort : e.dotPort }));
+      return;
     }
-    if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
-    return serveStatic(req, res, url.pathname);
+    if (!url.pathname.startsWith('/api/')) { if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Method not allowed'); serveStatic(res, url.pathname); return; }
+    const outside = url.pathname.startsWith('/api/v1/');
+    const hit = outside ? find(v1, req.method, url.pathname.slice(8)) : find(routes, req.method, url.pathname.slice(5));
+    if (outside) authorise(req, req.method !== 'GET');
+    // a page on another site cannot send this header, so it cannot change anything with your Umbrel login
+    else if (req.method !== 'GET' && req.headers['x-resolver'] !== '1') throw new HttpError(403, 'Missing request header');
+    if (!hit) throw new HttpError(404, 'Unknown API call');
+    const isImport = url.pathname === '/api/import';
+    const ctx = { req, id: hit.id, query: Object.fromEntries(url.searchParams), body: req.method === 'GET' || isImport ? {} : await ipc.body(req, 96 * 1024 * 1024), raw: isImport ? await rawBody(req, 256 * 1024 * 1024) : null };
+    const out = await hit.fn(ctx);
+    const text = typeof out === 'string';
+    res.writeHead(200, { ...HEAD, 'cache-control': 'no-store', 'content-type': text ? 'text/plain; version=0.0.4' : 'application/json; charset=utf-8' });
+    res.end(text ? out : JSON.stringify(out ?? {}));
   } catch (e) {
     const status = e.status || 500;
-    if (status >= 500) console.error(`${req.method} ${url.pathname}: ${e.stack || e.message}`);
-    return send(res, status, { error: e.message, problem: e.problem || null });
+    if (status === 500) console.error(`${req.method} ${url.pathname}: ${e.stack || e.message}`);
+    if (res.headersSent) { res.end(); return; }
+    res.writeHead(status, { ...HEAD, 'content-type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: e.message, code: e.code }));
   }
 });
 
-// --- background work ----------------------------------------------------------------------------------------------
-
-async function sampleStats() {
-  try { stats.add(parseStats(await resolver.control('stats_noreset', { timeout: 5000 }))); } catch { /* Unbound down or reloading */ }
-}
-
-async function watchNetwork() {
-  // A new or lost address (DHCP, Wi-Fi, Tailscale) changes what Unbound has to listen on; a pause may have ended.
-  try {
-    const built = resolver.build();
-    const state = resolver.readState();
-    if (state.restartKey !== built.restartKey || !Resolver.same(resolver.readConfDir(resolver.confDir), built.files)) {
-      console.log(`network or settings changed, listening on: 127.0.0.1 ${built.listen.join(' ')}`);
-      await resolver.apply();
-    }
-  } catch (e) { console.error(`apply: ${e.message}`); }
-}
-
-// When a pause ends, put the blocklists back at that minute (the watcher would only notice within a minute).
-let pauseTimer = null;
-function schedulePauseEnd() {
-  clearTimeout(pauseTimer);
-  const until = settings.value.blocking.pausedUntil;
-  if (!until) return;
-  const ms = Date.parse(until) - Date.now();
-  pauseTimer = setTimeout(async () => {
-    try {
-      const cur = settings.value.blocking;
-      if (cur.pausedUntil && Date.parse(cur.pausedUntil) <= Date.now()) settings.save({ ...settings.value, blocking: { ...cur, pausedUntil: null } });
-      await resolver.apply();
-    } catch (e) { console.error(`pause end: ${e.message}`); }
-  }, Math.max(0, Math.min(ms, 2 ** 31 - 1)) + 500);
-}
-
 async function main() {
-  resolver.ensureDirs();
-  server.listen(PORT, HOST, () => console.log(`Home Resolver ${VERSION}: panel on http://${HOST}:${PORT}, data in ${DATA_DIR}`));
-  try {
-    const r = await resolver.apply();
-    console.log(`Unbound config ${r.changed ? `applied (${r.how})` : 'unchanged'}; listening on 127.0.0.1 ${r.listen.join(' ')}`);
-  } catch (e) { console.error(`first apply: ${e.message}`); }
-  if (listsDue()) updateLists().catch((e) => console.error(`blocklists: ${e.message}`));
-  schedulePauseEnd();
-
-  sampleStats();
-  const timers = [
-    setInterval(sampleStats, 30 * 1000),
-    setInterval(() => stats.save(), 5 * 60 * 1000),
-    setInterval(watchNetwork, 60 * 1000),
-    setInterval(() => resolver.rotateLog(), 5 * 60 * 1000),
-    setInterval(() => { if (listsDue()) updateLists().catch((e) => console.error(`blocklists: ${e.message}`)); }, 15 * 60 * 1000),
-  ];
-  const bye = () => { timers.forEach(clearInterval); stats.save(); server.close(); process.exit(0); };
-  process.on('SIGTERM', bye);
-  process.on('SIGINT', bye);
+  settings.load();
+  process.env.TZ = settings.value.timezone || process.env.HOST_TZ || 'UTC';
+  // take over lists of your own written before 0.3
+  const old = settings.value.blocking.custom.filter((c) => c.format !== SCHEMA);
+  if (old.length || !settings.fresh) settings.save({ ...settings.value, blocking: { ...settings.value.blocking, custom: settings.value.blocking.custom.map((c) => (c.format === SCHEMA ? c : saveCustom(c, store.readCustom(c.id)))) } });
+  if (old.length) engine('POST', '/reload', {}).catch(() => {});
+  server.listen(PORT, HOST, () => console.log(`Home Resolver ${VERSION}: panel on port ${PORT}`));
+  const tick = () => { const due = listsDue(); if (due && !updating) updateLists(due).catch((e) => console.error(`lists: ${e.message}`)); };
+  setTimeout(tick, 5000);
+  setInterval(tick, 10 * 60 * 1000);
+  setInterval(() => { // a pause that is over leaves no trace in the settings
+    const p = settings.value.blocking.pausedUntil;
+    if (p && p !== 'forever' && Date.parse(p) < Date.now()) settings.save({ ...settings.value, blocking: { ...settings.value.blocking, pausedUntil: null } });
+  }, 60000);
+  for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => process.exit(0));
 }
 
-if (require.main === module) main();
-
-module.exports = { routes, reverseName, dnsAddresses, VERSION };
+if (require.main === module) main().catch((e) => { console.error(e.stack); process.exit(1); });
+module.exports = { routes, v1, listsDue, settings, store, find };

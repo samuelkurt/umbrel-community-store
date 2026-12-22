@@ -12,9 +12,10 @@ Four apps:
   the container mounts `hooks/` and unpacks the archive into a tmpfs `/app` at every start, no script or executable bit involved).
   After changing `samuelkurt-blockhaus/src` run `node scripts/sync-solo.js` and commit the two archives. A leftover
   `samuelkurt-blockhaus-solo/src` folder in the repo is obsolete and should be deleted.
-- **Home Resolver** (`samuelkurt-resolver`): your own recursive DNS resolver (Unbound) with DNSSEC, optional
-  blocklists and a panel. Packaged the same way: the panel code is `hooks/resolver-src.tar.gz`; after changing
-  `samuelkurt-resolver/src` run `node scripts/pack-resolver.js` and commit the archive. See `samuelkurt-resolver/README.md`.
+- **Home Resolver** (`samuelkurt-resolver`): DNS for the whole home. Resolves names itself or forwards them encrypted,
+  blocks ads and trackers, groups and rules per device, query log, DHCP, import from Pi-hole. Packaged the same way: the
+  code is `hooks/resolver-src.tar.gz`; after changing `samuelkurt-resolver/src` run `node scripts/pack-resolver.js` and
+  commit the archive. See `samuelkurt-resolver/README.md`.
 
 The rest of this file is about the playit.gg app.
 

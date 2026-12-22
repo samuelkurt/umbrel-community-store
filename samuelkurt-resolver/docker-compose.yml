@@ -1,39 +1,23 @@
 version: "3.7"
 
-# Home Resolver: your own recursive DNS resolver (Unbound) with a small panel.
+# Home Resolver: DNS for your home. Four small containers:
+#   web      the panel, an ordinary container like Blockhaus Solo's; umbrelOS puts its login in front
+#   dns      the DNS engine on port 53
+#   unbound  looks names up from the root servers, only reachable from this machine
+#   dhcp     hands out addresses, only when you turn it on
 services:
   app_proxy:
     environment:
-      # The panel runs in host networking (it has to see the Umbrel's network addresses) and listens on 127.0.0.1 only.
-      # umbrelOS's app gateway runs on the host itself (umbreld), so it reaches the panel there and adds the Umbrel login.
-      APP_HOST: 127.0.0.1
-      APP_PORT: 3991
-
-  # The resolver. Host networking so devices on the network reach port 53 directly and Unbound sees their real
-  # addresses (for the allowed-networks check). It listens on each address of the Umbrel separately, never on 0.0.0.0.
-  dns:
-    image: klutchell/unbound:1.26.3@sha256:708f2bb58bf9e3939f01b2a56007fbf07a306b966188a651b783d9816135d1cc
-    network_mode: host
-    # The panel restarts Unbound (needed when the listening addresses change) by telling it to stop; Docker then starts
-    # it again. on-failure would leave it stopped after that clean exit.
-    restart: unless-stopped
-    stop_grace_period: 20s
-    command: ["-d", "-c", "/hooks/unbound.conf"]
-    volumes:
-      # Fixed base config, replaced on every app update.
-      - ${APP_DATA_DIR}/hooks:/hooks:ro
-      # Config written by the panel.
-      - ${APP_DATA_DIR}/data/unbound:/config:ro
-      # Remote-control socket, shared with the panel.
-      - ${APP_DATA_DIR}/data/run:/run/unbound
-      # Unbound's log, read by the panel.
-      - ${APP_DATA_DIR}/data/log:/var/log/unbound
+      # Format: <app-id>_<docker-service-name>_1
+      APP_HOST: samuelkurt-resolver_web_1
+      APP_PORT: 3000
+      # /api/v1 is for Home Assistant and scripts. It checks a token of its own.
+      PROXY_AUTH_WHITELIST: "/api/v1/*"
 
   # The panel. Its code is unpacked fresh at every start from hooks/resolver-src.tar.gz (umbrelOS copies hooks/ on every
-  # update, but never src/), the same way as Blockhaus Solo. /app is a tmpfs, so nothing stale can stay behind.
+  # update, but never src/), the same way as Blockhaus Solo. /app is a tmpfs, so nothing old can stay behind.
   web:
-    image: node:22-alpine
-    network_mode: host
+    image: node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33
     restart: on-failure
     stop_grace_period: 10s
     working_dir: /app
@@ -41,13 +25,57 @@ services:
     tmpfs:
       - /app
     environment:
-      HOST: 127.0.0.1
-      PORT: 3991
+      HOST: 0.0.0.0
+      PORT: 3000
       DATA_DIR: /data
-      CONTROL_SOCKET: /data/run/control.sock
-      UNBOUND_LOG: /data/log/unbound.log
       NODE_ENV: production
     volumes:
       - ${APP_DATA_DIR}/hooks:/hooks:ro
-      # settings.json, stats.json, downloaded blocklists, the Unbound config it writes, the socket and the log
       - ${APP_DATA_DIR}/data:/data
+
+  # The engine. Host networking, so devices reach port 53 directly and it sees who asks. It listens on every address of
+  # the Umbrel separately and follows them when they change.
+  dns:
+    image: node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 10s
+    working_dir: /app
+    command: ["sh", "-c", "tar -xzf /hooks/resolver-src.tar.gz -C /app && exec node /app/engine.js"]
+    tmpfs:
+      - /app
+    environment:
+      DATA_DIR: /data
+      NODE_ENV: production
+    volumes:
+      - ${APP_DATA_DIR}/hooks:/hooks:ro
+      # settings, lists, query log, and the sockets to the panel and to Unbound
+      - ${APP_DATA_DIR}/data:/data
+
+  # Unbound: recursion, DNSSEC and a large cache on 127.0.0.1:15335.
+  unbound:
+    image: klutchell/unbound:1.26.3@sha256:708f2bb58bf9e3939f01b2a56007fbf07a306b966188a651b783d9816135d1cc
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 10s
+    command: ["-d", "-c", "/hooks/unbound.conf"]
+    volumes:
+      - ${APP_DATA_DIR}/hooks:/hooks:ro
+      # the part of the config that depends on your settings, written by the engine
+      - ${APP_DATA_DIR}/data/unbound:/config:ro
+      # its remote control, a unix socket for the engine
+      - ${APP_DATA_DIR}/data/run:/run/unbound
+
+  # DHCP: dnsmasq, without DNS. Waits until the engine writes a config, and takes over a new one within seconds.
+  dhcp:
+    image: dockurr/dnsmasq:2.93@sha256:b40fbaa3a9c3742d5943a4bec789dabc6c5c932b2db76a4e052c84f0b8d173a2
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 5s
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    entrypoint: ["/bin/sh", "/hooks/dhcp.sh"]
+    volumes:
+      - ${APP_DATA_DIR}/hooks:/hooks:ro
+      - ${APP_DATA_DIR}/data/dhcp:/dhcp

@@ -1,89 +1,92 @@
 # Home Resolver
 
-Your own **recursive DNS resolver** on the Umbrel: [Unbound](https://nlnetlabs.nl/projects/unbound/) asks the root name
-servers and each domain's own name servers itself, checks every answer with DNSSEC and keeps a cache. No DNS provider
-(Google, Cloudflare, Quad9, your internet provider) sees the names your devices look up. Optional blocklists block ads,
-trackers and malware for the whole network.
+DNS for your whole home, on your Umbrel: it looks names up itself from the root servers (or forwards them encrypted to
+servers you choose), blocks ads and trackers, gives devices different rules, and shows what they ask for.
 
-Packaged like Blockhaus Solo: a stock image, and the panel's code travels as `hooks/resolver-src.tar.gz`, which the
-container unpacks into a tmpfs `/app` at every start (umbrelOS copies only `docker-compose.yml`, `hooks/` and
-`umbrel-app.yml` when an app is updated, never `src/`). No script needs an executable bit.
+## Install or update
+
+1. Install **Home Resolver** from this store, or update it. Settings and lists from 0.2 are taken over; the old settings
+   are kept as `data/settings.json.v0.2`.
+2. Open the app. The dashboard shows the address to use. Follow **Connect devices**.
+3. **Check-up → Run all tests.** If something is wrong, it says what. **Copy report** puts everything needed for help
+   into the clipboard.
+
+Pi-hole and AdGuard Home use port 53 too, so only one of them can run.
+
+### If devices got no internet with 0.2
+
+Version 0.2 listened on the Umbrel's IPv6 address and told you to enter it in the router, but refused devices that ask
+over IPv6, because at home they have public addresses. Phones prefer IPv6, so they were hit first. Since 0.3 every device
+in the Umbrel's own networks may ask, and refused devices show up on the dashboard. For the router, use the IPv6 address
+marked "stays the same" on **Connect devices**; the public one changes when your provider gives you a new prefix.
 
 ## How it is built
 
+| Container | What it does | Network |
+|---|---|---|
+| `web` | The panel, an ordinary container like Blockhaus Solo's. umbrelOS puts its login in front (umbrelOS 1 and 2) | bridge |
+| `dns` | The engine: port 53 on every address of the Umbrel, rules, cache, query log, encrypted DNS, time server | host |
+| `unbound` | Recursion, DNSSEC, large cache. Only on 127.0.0.1:15335 | host |
+| `dhcp` | dnsmasq, DHCP only. Idle until you turn it on | host |
+
+- Panel and engine are the same archive, `hooks/resolver-src.tar.gz`, unpacked into a tmpfs at every start (umbrelOS copies
+  only `docker-compose.yml`, `hooks/` and `umbrel-app.yml` on updates, never `src/`).
+- They talk over unix sockets in `data/run/`: panel → engine → Unbound. No open ports, no Docker socket.
+- The engine binds every address separately, never `0.0.0.0`, and follows changes without a restart. If the panel is
+  updated or crashes, DNS goes on. If Unbound is gone, cached, blocked and local names still work.
+- A query: allowed to ask? → names at home → schedule → rules, services, lists → forwarded domains → cache → Unbound →
+  is the real name behind an alias blocked? → answer and log. Order of rules as in Pi-hole: allow rules, deny rules,
+  allow lists, block lists, deny regex.
+
+Other apps on the Umbrel can reach the panel inside Docker's network without the Umbrel login, as with every Umbrel app.
+
+## Compared with Pi-hole 6
+
+| Pi-hole | Here |
+|---|---|
+| Dashboard, query log with filters, long-term data | ✓ SQLite, 1 to 3650 days, or in memory only |
+| Lists (block and allow), hosts/domain/AdBlock formats, search | ✓ plus your own lists with an editor |
+| Domains: exact, wildcard, regex with `;querytype=`, `;invert`, `;reply=` | ✓ patterns that could freeze DNS are refused |
+| Groups, clients by IP, network, MAC address, name | ✓ IPv6 addresses of a device are recognised by its MAC address |
+| Pause blocking, blocking modes NULL, IP, NXDOMAIN, NODATA, reason in the answer (EDE) | ✓ plus "refused" |
+| CNAME inspection, Firefox and iCloud Private Relay, designated resolvers | ✓ |
+| Local DNS and CNAME records, conditional forwarding, never forward non-FQDN / private ranges | ✓ plus wildcard, TXT, MX, SRV, PTR |
+| Upstream servers, DNSSEC, cache settings, stale answers | ✓ plus own recursion, HTTPS, TLS, four strategies, fallback |
+| DHCP with reservations, IPv6 announcements, rapid commit, only known devices; `dhcp-discover` | ✓ the search also runs before DHCP is switched on |
+| Rate limit, privacy levels 0–3, hide names and devices, EDNS client subnet | ✓ |
+| Network overview, diagnosis messages, debug log | ✓ Tools and Check-up |
+| Teleporter, API with app passwords | ✓ backup, import of Pi-hole 5 and 6 exports, `/api/v1` with tokens |
+| NTP server | ✓ (umbrelOS keeps the clock itself) |
+
+**Not here, on purpose or because it makes no sense on an Umbrel:** own login, 2FA and web server settings (umbrelOS does
+that), the `pihole` command line, restart/power off, setting the system clock, custom dnsmasq lines, clients by network
+interface, device makers from MAC addresses, ESNI blocking (that technique is dead).
+
+**Not in Pi-hole:** safe search, 25 services to block with one click, times without internet, DNS servers per group,
+DNS over HTTPS and TLS both to servers and for your devices (with profiles for Apple devices), device check, setup guides,
+self-test, Prometheus metrics.
+
+**Not built:** DNS over QUIC and HTTP/3 (not stable in Node yet), parental filtering by content.
+
+## API
+
+`http://umbrel.local:3990/api/v1/…` with `Authorization: Bearer <token>` (Settings → For other programs).
+
 | | |
 |---|---|
-| `dns` container | `klutchell/unbound:1.26.3` (pinned by digest; amd64, arm64, arm), host networking, port 53 UDP and TCP |
-| `web` container | `node:22-alpine`, host networking, the panel on **127.0.0.1:3991** only |
-| Tile | umbrelOS's app gateway (umbreld runs on the host) forwards port 3990 to 127.0.0.1:3991 and puts the Umbrel login in front |
-| Base config | `hooks/unbound.conf`: fixed paths, root key, control socket. Includes `data/unbound/*.conf` |
-| Panel config | `data/unbound/10-server.conf` (addresses, access, cache, local names) and `20-blocklist.conf` |
-| Panel ↔ Unbound | Unbound's remote control over a unix socket in `data/run/` (no TCP port, no certificates) |
+| `GET status` | version, blocking on or off, number of blocked names |
+| `GET summary?hours=24` | queries, blocked, cached, top names and devices |
+| `GET queries?domain=&client=&status=&type=&limit=` | the query log |
+| `POST blocking` | `{"enabled": false, "minutes": 30}` or `{"enabled": true}`; the token must be allowed to |
+| `GET metrics` | Prometheus |
 
-Why host networking: devices must reach port 53 directly, and Unbound must see their real addresses to decide who may
-ask. Unbound listens **on each address of the Umbrel separately**, never on `0.0.0.0`. A wildcard bind on port 53
-collides with anything that holds port 53 on one address (systemd-resolved's `127.0.0.53`, the dnsmasq of umbrelOS
-Machines). The panel lists the addresses (`os.networkInterfaces()`, without Docker, VM and other bridges), checks them
-every minute, and restarts Unbound when one comes or goes.
-
-Changes from the panel are applied with `reload_keep_cache` (the cache stays). Unbound opens its sockets only at start,
-so a change of listening address needs a restart: the panel sends `stop`, and Docker starts the container again
-(`restart: unless-stopped`). If Unbound does not come back after a change, the panel puts the last working config back
-and shows why (it checks port 53 itself: Unbound reports a busy port only in the container log).
-
-## Install
-
-1. Install **Home Resolver** from this store. App folder: `~/umbrel/app-data/samuelkurt-resolver/`.
-2. Open the tile. **Overview** shows "Running" and the Umbrel's address.
-3. In your router, give the Umbrel a **fixed address** (DHCP reservation).
-4. In the router's DHCP or DNS settings, enter that address as the **only** DNS server. A second server (the router
-   itself, 1.1.1.1) would answer some lookups past the resolver.
-5. Reconnect a device; its queries show up on **Overview**. **Test a name → DNSSEC check** confirms validation works.
-
-### Before you rely on it
-
-- **Pi-hole and AdGuard Home** also need port 53. Only one of them can run. If another one has the port, the
-  Overview says so.
-- While the app is stopped or being updated, devices that use only this resolver cannot look up names. If the Umbrel
-  gets its own DNS server from the router, it cannot either, and an umbrelOS or app update may fail to download.
-  Pi-hole's Umbrel page warns about the same thing. Before such an update, set a backup DNS server (for example
-  your router's own or 9.9.9.9) in the router for a moment, and remove it afterwards.
-- Allowed networks: the private ranges, Tailscale (100.64.0.0/10) and IPv6 local addresses. Everything else is
-  refused, so the resolver is not open to the internet even on a machine with a public address.
-
-## Pages
-
-- **Overview**: **Your DNS server**, the address to enter (big, with a copy button), plus the other addresses
-  (IPv6, Tailscale), the same address under the app name on every page, setup guides (router with FRITZ!Box hints,
-  Windows, macOS, iPhone/iPad, Android, Linux, Tailscale, browsers with "secure DNS"), and **Is this device using
-  it?**: the browser looks up a random name under `hr-check.home.arpa`; Unbound logs who asked (an `inform` zone), so
-  the panel can say yes or no and from which address the lookups arrive (the router's, when it forwards them).
-  Below: running or not (with the reason), queries, cache share, lookup time, DNSSEC, blocked domains, pause, a 24 h chart.
-- **Test a name**: any record type, response code, DNSSEC flag, time, and **which of your lists block or allow it**
-  (with the rule that matched, also a parent domain), with a button **Always allow this name** (goes into your own
-  list "Allowed from the panel"). DNSSEC check.
-- **Blocklists**: off by default.
-  - **Your own lists**: as many as you like, each a block list or an allow list, written in the panel or imported
-    from a file (one domain per line, `*.example.com`, hosts-file lines, `||domain^`; `#` comments are kept).
-  - **Lists from the internet**: suggested StevenBlack Unified and HaGeZi Light / Normal / Pro, or any URL, each as
-    block list or allow list. Daily update with `If-None-Match`, at most 1,000,000 domains and 64 MB per list.
-  - Each entry covers its subdomains; an allowed name frees its subdomains. Blocked names get 0.0.0.0 / :: or
-    "does not exist".
-  - **Pause** for 5 min to 4 h (it switches itself back on), and **devices that skip blocking** (addresses or
-    networks; done with Unbound tags, the devices still use the resolver for everything else).
-- **Local names**: `nas.home.arpa → 192.168.1.20` (with reverse lookup), and forwarding of the router's own domain
-  (`fritz.box`, `lan`) to the router.
-- **Activity** (with the query log on): queries and blocked ones in the log, most asked, most blocked, devices (named
-  by reverse lookup), recent queries with a "blocked" mark, and Unbound's own log.
-- **Settings**: listening addresses, allowed networks, IPv6, cache size, prefetch, serve-expired, DNS rebinding
-  protection with exceptions (`plex.direct`), query log (off by default), **backup and restore** (one JSON file with
-  every setting and your own lists), reset.
+umbrelOS lets only this path through without its login.
 
 ## Data folder
 
-`data/settings.json` (settings), `data/stats.json` (24 h of counts), `data/blocklists/*.txt` (downloaded lists, one
-domain per line), `data/custom/*.txt` (your own lists, as you wrote them), `data/unbound/` (config the panel writes), `data/unbound-good/` (the last config Unbound accepted),
-`data/log/unbound.log` (rotated at 8 MB), `data/run/control.sock`.
+`settings.json`, `queries.db` (query log), `blocklists/` (lists, ready for the engine), `custom/` (your own lists as you
+wrote them), `notices.json`, `tls/` (your certificate), `unbound/` and `dhcp/` (config the engine writes, DHCP leases),
+`run/` (sockets).
 
 ## Development
 
@@ -92,33 +95,21 @@ cd samuelkurt-resolver/src && node --test test/*.test.js
 node scripts/pack-resolver.js   # from the store root, after every change in src/; a test fails when you forget
 ```
 
-Running the panel on a computer, against a local Unbound on a high port:
-`DATA_DIR=… CONTROL_SOCKET=… UNBOUND_LOG=… DNS_PORT=15353 node server.js`.
+Needs Node 26 (the version in the containers). `engine.js` and `server.js` run on any computer with `DATA_DIR`,
+`DNS_PORT`, `UNBOUND_PORT`, `FORWARD_PORT` and `PORT` set to free ports.
 
 ## Verified and not verified
 
-Verified (real, not mocked), with Unbound 1.26.3 from Homebrew on macOS and the panel's real code:
-- `unbound-checkconf` accepts the base config (also with no included files yet) and a generated config with every
-  feature on and a 91,597-domain blocklist.
-- Remote control over the unix socket (`status`, `stats_noreset`, `reload_keep_cache`, `stop`, `flush_zone`).
-- First start: the panel writes its files, stops Unbound, the restart loop starts it, it listens on each address.
-- Reload keeps the cache (243 cached records before and after). Local names, reverse lookups, router domain.
-- Recursive lookups with DNSSEC (A, AAAA, MX, TXT, PTR, HTTPS, NXDOMAIN); DNSSEC check passes.
-- Blocklists: HaGeZi Light and StevenBlack downloaded, 129,719 zones loaded by reload in seconds, 0.0.0.0 and
-  NXDOMAIN answers, allowlist with subdomains, own block list, conditional re-download (304).
-- Port 53 held by another program: the panel names it; Unbound recovers on its own when the port is free.
-- A config Unbound refuses: the panel restores the last working one (with a simulated Unbound; the real one was
-  tested with an address that does not exist).
-- The panel in a browser: every page, no console errors apart from the device check's own lookup; strict
-  Content-Security-Policy.
-- 0.2.0, also with the real Unbound: your own block and allow lists (domains, `*.`, hosts lines, `||domain^`), the
-  "blocked by" explanation, "always allow" (no duplicates), editing, deleting, backup and restore; allow lists only
-  add zones where needed; a device on the bypass list gets real answers while others are blocked (`define-tag`,
-  `access-control-tag`, `local-zone-tag`; `unbound-checkconf` accepts it with 91,597 tagged zones); pause and resume;
-  the device check finds the asking address in the log; Activity counts, top lists and names.
-  Not tried from another device: the Mac's firewall blocks incoming connections, so every query came from 127.0.0.1.
+Verified on a Mac with Node 26 and the real Unbound 1.26.3, from the packed archive:
+- 32 automated tests, among them panel and engine as two processes with real sockets.
+- Recursion, DNSSEC (signed, forged), forwarding to all 16 suggested servers over plain DNS, TLS and HTTPS, a dead server
+  first in the list, Unbound killed and started again.
+- Groups, regex, services, safe search, CNAME inspection, schedules, encrypted DNS for devices, time server.
+- About 80,000 lookups per second from the cache; 1.3 million blocked names load in 0.4 s with pauses of at most 15 ms.
+- Every page in the browser, desktop and phone width, light and dark.
+- Settings written by the real 0.2.0 code are taken over.
 
-Not verified (no Docker here): anything inside umbrelOS. In particular, that umbreld's gateway accepts
-`APP_HOST: 127.0.0.1` (its source says IP addresses are used as they are; not tried), the `klutchell/unbound` image
-itself (paths, uid 101, root key), Docker restarting the container after Unbound's clean exit, `ip-freebind` (Linux
-only), Alpine's tar with the archive, ARM, and the router setup with real devices.
+Not verified: anything on Linux or umbrelOS. In particular DHCP with real devices (the config is written from dnsmasq's
+documentation, dnsmasq itself was not run), reading devices from the kernel's tables, listening on the IPv6 link-local
+address on Linux, and the containers themselves. The three things 0.3 shares with 0.2 (Unbound image, archive unpacked at
+start, sockets in the data folder) worked on an Umbrel.
