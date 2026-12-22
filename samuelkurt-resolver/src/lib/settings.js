@@ -7,6 +7,7 @@ const { normDomain, isIp, normCidr, normMac, parseServer, formatServer, parseUps
 const { LISTS, UPSTREAMS, SERVICES } = require('./catalog');
 const { writeFile } = require('./lists');
 const { checkRecord, RECORD_TYPES } = require('./records');
+const { COUNTRIES } = require('./popular');
 
 const SCHEMA = 3;
 const PRIVATE_NETS = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7', 'fe80::/10'];
@@ -29,7 +30,7 @@ function defaults() {
     routerNames: true, // ask the router what a device is called
     records: [],
     dnsLists: [],
-    auto: { enabled: false, top: 500, minutes: 60 }, // the automatic list; your names for it are in data/dns/auto.txt
+    auto: { enabled: false, popular: 1000, country: 'auto', top: 500, minutes: 60 }, // the automatic list; your names for it are in data/dns/auto.txt
     forwardZones: [],
     special: { mozilla: true, relay: true, ddr: true },
     rateLimit: { count: 1000, seconds: 60 },
@@ -143,7 +144,7 @@ function normalise(input, { strict = false } = {}) {
     return { id: l.id, name: text(l.name, 80), enabled: bool(l.enabled, true), count: int(l.count, 0, 1e9, 0), skipped: int(l.skipped, 0, 1e9, 0), updatedAt: text(l.updatedAt) || null };
   });
   const AU = obj(s.auto);
-  out.auto = { enabled: bool(AU.enabled, false), top: oneOf(Number(AU.top), [0, 100, 500, 1000, 5000], d.auto.top), minutes: oneOf(Number(AU.minutes), [15, 60, 360, 1440], d.auto.minutes) };
+  out.auto = { enabled: bool(AU.enabled, false), popular: oneOf(Number(AU.popular ?? d.auto.popular), [0, 100, 500, 1000, 5000], d.auto.popular), country: oneOf(AU.country, ['auto', 'world', ...COUNTRIES], 'auto'), top: oneOf(Number(AU.top), [0, 100, 500, 1000, 5000], d.auto.top), minutes: oneOf(Number(AU.minutes), [15, 60, 360, 1440], d.auto.minutes) };
   out.forwardZones = each(s.forwardZones, (z) => {
     const domain = z.domain ? normDomain(String(z.domain), { allowSingleLabel: true }) : null;
     const cidr = z.network ? normCidr(String(z.network)) : null;

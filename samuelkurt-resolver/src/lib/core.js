@@ -22,8 +22,11 @@ const plainIp = (ip) => { const i = ip.indexOf('%'); const a = i === -1 ? ip : i
 
 class Core {
   // recursor: async (packet) => answer from Unbound. log: (row) => void. notice: (code, text, key) => void
-  constructor({ recursor, log = () => {}, notice = () => {}, now = () => new Date() }) {
+  // renew: async (name) => a new entry for the automatic list, null when the name is gone, throws when that fails
+  constructor({ recursor, renew = null, log = () => {}, notice = () => {}, now = () => new Date() }) {
     this.recursor = recursor;
+    this.renew = renew;
+    this.renewing = new Set();
     this.log = log;
     this.notice = notice;
     this.now = now;
@@ -76,7 +79,20 @@ class Core {
 
   // The automatic list. names: { name: { a, aaaa, cnames, at } } or null. Up to maxAge an entry is used straight away;
   // after that (nobody refreshes it any more) only when a real lookup fails.
-  setAuto(names, maxAge = 0) { this.auto = names ? new Map(Object.entries(names)) : null; this.autoAge = maxAge; }
+  setAuto(names, maxAge = 0) {
+    const old = this.auto;
+    this.auto = names ? new Map(Object.entries(names)) : null;
+    if (old && names) for (const [n, e] of this.auto) { const o = old.get(n); if (o && o.at > e.at) this.auto.set(n, o); } // renewed meanwhile
+    this.autoAge = maxAge;
+  }
+  // Big sites move their addresses within minutes. Whoever asks gets the stored answer at once, and it is looked up again
+  // in the background, so the next answer is current.
+  renewAuto(name) {
+    const e = this.auto.get(name);
+    if (!this.renew || this.renewing.has(name) || this.renewing.size >= 50 || Date.now() - e.at < 1000 * Math.min(3600, Math.max(60, e.ttl || 300))) return;
+    this.renewing.add(name);
+    this.renew(name).then((n) => { if (this.auto && this.auto.has(name)) { if (n) this.auto.set(name, n); else this.auto.delete(name); } }, () => { /* the stored answer stays */ }).finally(() => this.renewing.delete(name));
+  }
   fromAuto(q, p) {
     // not for groups with DNS servers of their own, nor for programs that check DNSSEC signatures themselves
     if (!this.auto || p.upstream || (q.type !== TYPES.A && q.type !== TYPES.AAAA)) return null;
@@ -213,7 +229,7 @@ class Core {
     const kept = this.fromAuto(q, st.profile);
     const keep = (status) => ({ status, via: 'Automatic list', info: { addresses: kept.ips, cnames: kept.cnames, minTtl: 60 }, rcode: 0, reply: wire.buildAnswer(q, { answers: kept.ips.map((ip) => ({ name: null, type: q.type, ttl: 60, data: wire.ipBytes(ip) })) }) });
     let r;
-    if (kept && kept.fresh) r = keep('local');
+    if (kept && kept.fresh) { r = keep('local'); this.renewAuto(name); }
     else {
       try { r = await this.lookup(q, st.profile); } catch (e) { if (!kept) throw e; r = keep('stale'); }
       if (kept && r.status === 'failed' && r.dnssec !== 2) r = keep('stale'); // forged answers stay refused

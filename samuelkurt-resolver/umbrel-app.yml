@@ -4,7 +4,7 @@ name: Home Resolver
 tagline: DNS for your whole home, blocks ads and trackers
 icon: https://raw.githubusercontent.com/samuelkurt/umbrel-community-store/main/samuelkurt-resolver/icon.svg
 category: networking
-version: "0.5.0"
+version: "0.5.1"
 port: 3990
 description: >-
   Your own DNS server on your Umbrel, for every device at home. It looks names
@@ -35,6 +35,11 @@ repo: https://github.com/samuelkurt/umbrel-community-store
 support: https://github.com/samuelkurt/umbrel-community-store/issues
 gallery: []
 releaseNotes: >-
+  0.5.1: The automatic list now also finds names nobody at home has looked up yet: popular websites of your country (or
+  worldwide), up to 5,000. "Go through them now" always uses what is in the field; before, new names were left out until
+  you pressed Save. Results count right away while a round is still running, and names in use keep themselves current.
+
+
   0.5.0: Automatic list on the page "Local DNS": goes through names and web addresses you give it, and through what your
   devices ask most, stores where they lead and keeps that current. These names are answered at once and keep working when
   looking up names fails. It never brings back a blocked name.

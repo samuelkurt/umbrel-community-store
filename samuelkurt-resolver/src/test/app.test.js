@@ -101,22 +101,29 @@ test('from an empty folder to a blocked ad, and everything around it', { timeout
   for (let i = 0; i < 4; i++) await dns('often.example');
   await dns('rarely.example');
   await until(async () => (await api('GET', 'queries?domain=often')).rows.length === 4, 'log');
-  const au = await api('PUT', 'auto', { enabled: true, top: 100, minutes: 60, text: 'https://site.example/page?x=1\nmissing.example\nmine.example' });
+  fs.writeFileSync(path.join(data, 'dns', 'popular.json'), JSON.stringify({ country: 'world', at: Date.now(), names: ['never-asked.example', 'site.example', 'missing-too.example', ...Array.from({ length: 150 }, (_, i) => `web${i}.example`)] }));
+  const au = await api('PUT', 'auto', { enabled: true, popular: 100, top: 100, minutes: 60, text: 'https://site.example/page?x=1\nmissing.example\nmine.example' });
   assert.deepEqual([au.code, au.names.names.length], [200, 6]);
   const list = await until(async () => { const r = await api('GET', 'auto'); return r.at && !r.state.running && r; }, 'first round');
   const stored = list.entries.map((x) => x.name);
-  assert.ok(['site.example', 'www.site.example', 'often.example'].every((n) => stored.includes(n)) && !stored.includes('rarely.example'), String(stored));
-  assert.deepEqual(list.missing.sort(), ['missing.example', 'www.missing.example']);
+  assert.ok(['site.example', 'www.site.example', 'often.example', 'never-asked.example', 'web96.example'].every((n) => stored.includes(n)) && !stored.includes('rarely.example') && !stored.includes('web97.example'), String(stored));
+  assert.deepEqual([list.from.own, list.from.popular, list.from.added, list.state.note], [4, 98, list.count, null], 'popular websites nobody has asked for');
+  assert.deepEqual(list.missing.sort(), ['missing-too.example', 'missing.example', 'www.missing.example']);
+  // more names while a round is running, or right after it: they are in the next one without waiting
+  await api('PUT', 'auto', { text: 'https://site.example/\nmine.example\nfirst.example' }); await api('PUT', 'auto', { text: 'https://site.example/\nmine.example\nfirst.example\nsecond.example' });
+  const more = await until(async () => { const r = await api('GET', 'auto?q=second'); return !r.state.running && r.found && r; }, 'round with more names');
+  assert.equal(more.count, list.count + 4);
+  assert.equal(more.found, 2);
   assert.equal(await dns('mine.example'), '0.0.0.0', 'on the automatic list and on a blocklist: stays blocked');
   internet = false;
   await api('POST', 'flush', {});
   assert.deepEqual([await dns('site.example'), await dns('rarely.example')], ['93.184.216.34', 'SERVFAIL'], 'the internet is gone, the list still answers');
-  await api('POST', 'auto-run', {});
+  await api('PUT', 'auto', {});
   const bad = await until(async () => { const r = await api('GET', 'auto'); return r.state.error && !r.state.running && r; }, 'round without internet');
-  assert.ok(/stay in use/.test(bad.state.error) && bad.count === list.count);
+  assert.ok(/stay in use/.test(bad.state.error) && bad.count === more.count);
   internet = true;
   await api('PUT', 'auto', { enabled: false });
-  assert.equal((await api('POST', 'auto-run', {})).code, 400);
+  assert.equal((await api('GET', 'auto')).state.running, false);
   const why = await api('POST', 'test', { name: 'https://sub.mine.example/path' });
   assert.deepEqual([why.name, why.status, why.explain.reasons[0].label], ['sub.mine.example', 'list', 'Mine']);
 

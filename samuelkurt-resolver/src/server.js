@@ -10,6 +10,7 @@ const { LISTS, UPSTREAMS, SERVICES } = require('./lib/catalog');
 const lists = require('./lib/lists');
 const { checkRecord, parseRecords } = require('./lib/records');
 const auto = require('./lib/auto');
+const popular = require('./lib/popular');
 const { QueryDb, STATUS } = require('./lib/db');
 const { importPihole } = require('./lib/importer');
 const { mobileconfig } = require('./lib/profile');
@@ -94,7 +95,9 @@ const saveCustom = (l, text) => ({ ...l, ...store.writeCustom(l.id, text, l), sa
 
 // --- the automatic list -------------------------------------------------------------------------------------------------------
 
-const autoState = { running: false, done: 0, total: 0, again: false, error: null };
+const autoState = { running: false, done: 0, total: 0, again: false, error: null, note: null };
+const homeCountry = () => popular.countryOf(process.env.TZ);
+// Where the names come from: what you entered, what your devices ask, and popular websites nobody may have asked for yet
 async function autoNames() {
   const s = settings.value;
   const own = auto.namesFrom(store.readDns('auto')).names;
@@ -106,21 +109,35 @@ async function autoNames() {
     const elsewhere = (n) => s.forwardZones.some((z) => z.domain && (n === z.domain || n.endsWith(`.${z.domain}`))); // the router's names
     asked = rows.filter((r) => r.n >= 3 && r.key.includes('.') && !r.key.endsWith('.arpa') && r.key !== s.domain.name && !r.key.endsWith(`.${s.domain.name}`) && !mine.has(r.key) && !elsewhere(r.key) && normDomain(r.key)).slice(0, s.auto.top).map((r) => r.key);
   }
-  return { own, asked, all: [...new Set([...own, ...asked])].slice(0, auto.MAX_NAMES) };
+  const web = s.auto.popular ? await popular.names({ dataDir: DATA, country: s.auto.country === 'auto' ? homeCountry() : s.auto.country, open: fetchImpl }) : { names: [], error: null };
+  const all = new Map(); // name -> source; the first one counts
+  for (const [source, names] of [['own', own], ['asked', asked], ['popular', web.names.slice(0, s.auto.popular)]]) for (const n of names) if (!all.has(n) && all.size < auto.MAX_NAMES) all.set(n, source);
+  return { all, note: web.error };
 }
 async function runAuto() {
-  if (autoState.running) { autoState.again = true; return; }
-  Object.assign(autoState, { running: true, done: 0, total: 0, again: false, error: null });
-  try {
-    const { all } = await autoNames();
-    autoState.total = all.length;
-    const v = await auto.collect({ names: all, old: auto.read(DATA), resolve: async (names) => (await engine('POST', '/resolve', { names }, 120000)).results, progress: (d) => { autoState.done = d; } });
-    // nothing at all worked: the internet or the engine is down, so keep what is there, with its age
-    if (all.length && v.failed.length === all.length) throw new Error('No name could be looked up. The last known answers stay in use.');
-    auto.write(DATA, v);
-    await engine('POST', '/auto', {});
-  } catch (e) { autoState.error = e.message; } finally { autoState.running = false; autoState.last = Date.now(); }
-  if (autoState.again) await runAuto();
+  if (autoState.running) { autoState.again = true; return; } // the running round stops and starts over with the new names
+  autoState.running = true;
+  const known = new Set(Object.keys((auto.read(DATA) || { names: {} }).names));
+  const put = async (v) => { auto.write(DATA, v); await engine('POST', '/auto', {}); };
+  let since = Infinity;
+  do {
+    Object.assign(autoState, { done: 0, total: 0, again: false, error: null, note: null });
+    const started = Date.now();
+    try {
+      const { all, note } = await autoNames();
+      Object.assign(autoState, { total: all.size, note });
+      const v = await auto.collect({ names: [...all.keys()], old: auto.read(DATA), since, save: put, stop: () => autoState.again || !settings.value.auto.enabled, resolve: async (names) => (await engine('POST', '/resolve', { names }, 120000)).results, progress: (d) => { autoState.done = d; } });
+      if (v.stopped) since = Math.min(since, started); // what this round already looked up need not be done again
+      else {
+        const stored = Object.keys(v.names);
+        v.from = { own: 0, asked: 0, popular: 0, added: stored.filter((n) => !known.has(n)).length };
+        for (const n of stored) v.from[all.get(n)]++;
+      }
+      delete v.stopped;
+      await put(v);
+    } catch (e) { autoState.error = e.message; }
+  } while (autoState.again && settings.value.auto.enabled);
+  Object.assign(autoState, { running: false, last: Date.now() });
 }
 function autoDue() {
   const a = settings.value.auto;
@@ -298,15 +315,14 @@ const routes = {
     const v = auto.read(DATA); const q = String(query.q || '').toLowerCase(); const text = store.readDns('auto');
     const names = v ? Object.entries(v.names).sort(([x], [y]) => x.localeCompare(y)) : [];
     const hits = q ? names.filter(([n, e]) => n.includes(q) || [...e.a, ...e.aaaa].some((ip) => ip.startsWith(q))) : names;
-    return { ...settings.value.auto, text, own: auto.namesFrom(text).names.length, state: autoState, at: v ? v.at : null, count: names.length, found: hits.length, entries: hits.slice(0, 300).map(([name, e]) => ({ name, a: e.a, aaaa: e.aaaa, at: e.at })), missing: v ? v.missing : [], failed: v ? v.failed : [], logged: settings.value.privacy.level === 0 };
+    return { ...settings.value.auto, home: homeCountry(), countries: popular.COUNTRIES, text, own: auto.namesFrom(text).names.length, state: autoState, from: (v && v.from) || null, at: v ? v.at : null, count: names.length, found: hits.length, entries: hits.slice(0, 300).map(([name, e]) => ({ name, a: e.a, aaaa: e.aaaa, at: e.at })), missing: v ? v.missing : [], failed: v ? v.failed : [], logged: settings.value.privacy.level === 0 };
   },
   'PUT auto': async ({ body }) => {
     if (typeof body.text === 'string') store.writeDns('auto', body.text);
-    const r = await change((s) => { s.auto = { ...s.auto, ...Object.fromEntries(['enabled', 'top', 'minutes'].filter((k) => k in body).map((k) => [k, body[k]])) }; });
+    const r = await change((s) => { s.auto = { ...s.auto, ...Object.fromEntries(['enabled', 'popular', 'country', 'top', 'minutes'].filter((k) => k in body).map((k) => [k, body[k]])) }; });
     if (settings.value.auto.enabled) runAuto().catch(() => {});
     return { ...r, ...(typeof body.text === 'string' ? { names: auto.namesFrom(body.text) } : {}) };
   },
-  'POST auto-run': async () => { if (!settings.value.auto.enabled) throw new HttpError(400, 'Turn the automatic list on first'); runAuto().catch(() => {}); return {}; },
   'GET cache': async ({ query }) => engine('GET', `/cache?${new URLSearchParams({ q: String(query.q || '').toLowerCase(), limit: String(query.limit || 100) })}`),
 
   // rules, groups, devices

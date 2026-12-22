@@ -203,9 +203,51 @@ test('automatic list: names from any text; a round keeps what it cannot look up'
   const auto = require('../lib/auto');
   assert.deepEqual(auto.namesFrom('https://de.wikipedia.org/wiki/DNS\n1,google.com\nheise.de/news https://www.golem.de:443/x # note\n192.168.1.1\nhttps://[2001:db8::1]/\nno names here\n*.umbrel.com').names, ['de.wikipedia.org', 'google.com', 'www.google.com', 'heise.de', 'www.heise.de', 'www.golem.de', 'umbrel.com', 'www.umbrel.com']);
   const old = { names: { 'a.com': { a: ['1.1.1.1'], aaaa: [], cnames: [], at: 5 }, 'gone.com': { a: ['2.2.2.2'], aaaa: [], cnames: [], at: 5 }, 'removed.com': { a: ['3.3.3.3'], aaaa: [], cnames: [], at: 5 } } };
-  const v = await auto.collect({ names: ['a.com', 'gone.com', 'new.com', 'bad.com'], old, now: () => 100, batch: 2, resolve: async (names) => names.map((name) => (name === 'new.com' ? { name, status: 'ok', a: ['4.4.4.4'], aaaa: ['::4'], cnames: ['x.net'] } : { name, status: name === 'gone.com' ? 'missing' : 'failed' })) });
-  assert.deepEqual(v.names, { 'a.com': old.names['a.com'], 'new.com': { a: ['4.4.4.4'], aaaa: ['::4'], cnames: ['x.net'], at: 100 } });
+  const v = await auto.collect({ names: ['a.com', 'gone.com', 'new.com', 'bad.com'], old, now: () => 100, batch: 2, resolve: async (names) => names.map((name) => (name === 'new.com' ? { name, status: 'ok', a: ['4.4.4.4'], aaaa: ['::4'], cnames: ['x.net'], ttl: 60 } : { name, status: name === 'gone.com' ? 'missing' : 'failed' })) });
+  assert.deepEqual(v.names, { 'a.com': old.names['a.com'], 'new.com': { a: ['4.4.4.4'], aaaa: ['::4'], cnames: ['x.net'], ttl: 60, at: 100 } });
   assert.deepEqual([v.missing, v.failed], [['gone.com'], ['a.com', 'bad.com']]);
+});
+
+test('automatic list: a long round stores as it goes, starts over quickly, gives up when nothing works', async () => {
+  const auto = require('../lib/auto');
+  const ok = async (names) => names.map((name) => ({ name, status: 'ok', a: ['9.9.9.9'], aaaa: [], cnames: [], ttl: 60 }));
+  const old = { at: 1, names: { 'done.com': { a: ['1.1.1.1'], aaaa: [], cnames: [], at: 50 }, 'last.com': { a: ['2.2.2.2'], aaaa: [], cnames: [], at: 5 } } };
+  const saved = []; const asked = []; let t = 100;
+  const v = await auto.collect({ names: ['done.com', 'a.com', 'b.com', 'last.com'], old, since: 40, batch: 1, every: 5, now: () => (t += 10), save: (x) => saved.push(x), resolve: (n) => { asked.push(...n); return ok(n); } });
+  assert.deepEqual(asked, ['a.com', 'b.com', 'last.com'], 'looked up a moment ago: not again');
+  assert.deepEqual([saved[0].at, Object.keys(saved[0].names).sort(), saved[0].names['last.com'].a], [1, ['a.com', 'done.com', 'last.com'], ['2.2.2.2']], 'nothing is lost in between');
+  assert.equal(Object.keys(v.names).length, 4);
+  let n = 0;
+  const s = await auto.collect({ names: ['a.com', 'b.com'], old: null, batch: 1, resolve: ok, stop: () => n++ === 1 });
+  assert.deepEqual([s.stopped, s.at, Object.keys(s.names)], [true, null, ['a.com']]);
+  let calls = 0;
+  await assert.rejects(auto.collect({ names: Array.from({ length: 500 }, (_, i) => `n${i}.com`), old, resolve: async () => { calls++; throw new Error('down'); } }), /stay in use/);
+  assert.equal(calls, 1, 'no internet: not 500 times in vain');
+});
+
+test('popular websites: newest month, no more than needed, without adult and gambling sites', async (t) => {
+  const popular = require('../lib/popular'); const zlib = require('node:zlib'); const { Readable } = require('node:stream');
+  const dataDir = tmp(t); const urls = []; let up = true;
+  const rows = ['origin,rank', 'https://www.news.de,1000', 'https://pornsite.com,1000', 'https://a.bets.com,1000', 'http://shop.de:8080,1000', 'https://news.org,5000', ...Array.from({ length: 200000 }, (_, i) => `https://site${i}.net,10000`)];
+  const reply = (status, body, enc) => { const s = Readable.from(body.length ? Array.from({ length: Math.ceil(body.length / 4096) }, (_, i) => body.subarray(i * 4096, i * 4096 + 4096)) : []); return { status, ok: status === 200, headers: { get: () => enc || null }, body: s }; };
+  let big = null;
+  const open = async (url) => {
+    urls.push(url); if (!up) throw new Error('offline');
+    if (/202612/.test(url)) return reply(404, Buffer.alloc(0));
+    if (/csv\.gz$/.test(url)) return (big = reply(200, zlib.gzipSync(rows.join('\n'))));
+    return /gambling/.test(url) ? reply(200, zlib.gzipSync('# list\nbets.com\n'), 'gzip') : reply(500, Buffer.alloc(0));
+  };
+  const got = await popular.load({ country: 'de', open, max: 10, now: new Date('2026-12-22') });
+  assert.deepEqual([got.length, got.slice(0, 4)], [10, ['www.news.de', 'shop.de', 'news.org', 'site0.net']]);
+  assert.match(urls[1], /country\/de\/202611\.csv\.gz$/);
+  assert.ok(big.body.destroyed && !big.body.readableEnded, 'the rest is not downloaded');
+  const now = Date.parse('2026-12-22'); const list = (o) => popular.names({ dataDir, country: 'world', open, now, ...o });
+  assert.equal((await list()).names.length, 5000);
+  up = false;
+  assert.deepEqual([(await list({ now: now + 864e5 })).error, (await list({ now: now + 9 * 864e5 })).names.length], [null, 5000]);
+  assert.match((await list({ now: now + 9 * 864e5 })).error, /offline/);
+  assert.deepEqual((await list({ country: 'it' })).names, [], 'not the sites of another country');
+  assert.deepEqual(['Europe/Berlin', 'Europe/Kyiv', 'Asia/Kolkata', 'America/Argentina/Buenos_Aires', 'UTC', ''].map(popular.countryOf), ['de', 'ua', 'in', 'ar', 'world', 'world']);
 });
 
 test('cache: expiry, old answers, size', () => {

@@ -36,21 +36,31 @@ const file = (dataDir) => path.join(dataDir, 'dns', 'auto.json');
 function read(dataDir) { try { const v = JSON.parse(fs.readFileSync(file(dataDir), 'utf8')); return v && v.names ? v : null; } catch { return null; } }
 function write(dataDir, v) { writeFile(file(dataDir), JSON.stringify(v)); }
 
-// One round. resolve(names) -> [{ name, status: 'ok'|'missing'|'failed', a, aaaa, cnames }]. What cannot be looked up
-// this time keeps its last known answer; what does not exist (any more) goes.
-async function collect({ names, old, resolve, progress = () => {}, batch = 60, now = Date.now }) {
+// One round. resolve(names) -> [{ name, status: 'ok'|'missing'|'failed', a, aaaa, cnames, ttl }]. What cannot be looked
+// up this time keeps its last known answer; what does not exist (any more) goes. Entries looked up after `since` count
+// as done. save(list so far) is called now and then, so a long round helps from the start. stop() -> true ends it early.
+async function collect({ names, old, resolve, progress = () => {}, save = () => {}, stop = () => false, since = Infinity, batch = 60, every = 10000, now = Date.now }) {
   const next = { at: now(), names: {}, missing: [], failed: [] };
-  for (let i = 0; i < names.length; i += batch) {
-    const part = names.slice(i, i + batch);
+  const before = (old && old.names) || {};
+  const todo = names.filter((n) => { if (!before[n] || before[n].at < since) return true; next.names[n] = before[n]; return false; });
+  const merged = () => { const all = { ...before, ...next.names }; for (const n of next.missing) delete all[n]; return { ...next, at: old ? old.at : null, names: all }; };
+  let saved = now(); let dead = 0; let done = names.length - todo.length;
+  for (let i = 0; i < todo.length; i += batch) {
+    if (stop()) return { ...merged(), stopped: true };
+    const part = todo.slice(i, i + batch);
     let res;
     try { res = await resolve(part); } catch { res = part.map((name) => ({ name, status: 'failed' })); }
     for (const r of res) {
-      const before = old && old.names[r.name];
-      if (r.status === 'ok') next.names[r.name] = { a: r.a, aaaa: r.aaaa, cnames: r.cnames, at: now() };
+      if (r.status === 'ok') next.names[r.name] = { a: r.a, aaaa: r.aaaa, cnames: r.cnames, ttl: r.ttl, at: now() };
       else if (r.status === 'missing') next.missing.push(r.name);
-      else { next.failed.push(r.name); if (before) next.names[r.name] = before; }
+      else { next.failed.push(r.name); if (before[r.name]) next.names[r.name] = before[r.name]; }
     }
-    progress(Math.min(names.length, i + batch), names.length);
+    // nothing at all works: the internet or the engine is down, so keep what is there, with its age
+    dead = res.every((r) => r.status === 'failed') ? dead + 1 : 0;
+    if (dead && (i === 0 || dead === 2)) throw new Error('No name could be looked up. The last known answers stay in use.');
+    done += part.length;
+    progress(done);
+    if (now() - saved > every && i + batch < todo.length) { saved = now(); await save(merged()); }
   }
   return next;
 }

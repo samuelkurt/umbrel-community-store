@@ -50,6 +50,7 @@ let applied = null; // { at, ms, error }
 
 const core = new Core({
   recursor: (packet) => channel.ask(packet),
+  renew: async (name) => { const r = await resolveName(name); if (r.status === 'failed') throw new Error('failed'); return r.status === 'ok' ? { a: r.a, aaaa: r.aaaa, cnames: r.cnames, ttl: r.ttl, at: Date.now() } : null; },
   notice: (code, text, key) => notices.add(code, text, key),
   log: (row) => {
     const p = settings.value.privacy;
@@ -136,7 +137,7 @@ async function resolveName(name) {
   try {
     const [a, aaaa] = await Promise.all([one('A'), one('AAAA')]);
     if (a.rcode === 3 || (!a.addresses.length && !aaaa.addresses.length)) return { name, status: 'missing' };
-    return { name, status: 'ok', a: a.addresses, aaaa: aaaa.addresses, cnames: [...new Set([...a.cnames, ...aaaa.cnames])] };
+    return { name, status: 'ok', a: a.addresses, aaaa: aaaa.addresses, cnames: [...new Set([...a.cnames, ...aaaa.cnames])], ttl: Math.min(3600, a.minTtl, aaaa.minTtl) };
   } catch { return { name, status: 'failed' }; }
 }
 
@@ -297,8 +298,9 @@ const routes = {
     return { total, entries: out };
   },
   'POST /resolve': async ({ names = [] }) => {
-    const todo = names.slice(0, 200); const out = [];
-    await Promise.all(Array.from({ length: 12 }, async () => { while (todo.length) out.push(await resolveName(todo.shift())); })); // 12 at a time: devices come first
+    const todo = names.slice(0, 200); const out = []; let bad = 0;
+    // 12 at a time: devices come first. After 12 failures in a row nothing works right now; no need to wait for the rest.
+    await Promise.all(Array.from({ length: 12 }, async () => { while (todo.length) { const name = todo.shift(); const r = bad < 12 ? await resolveName(name) : { name, status: 'failed' }; bad = r.status === 'failed' ? bad + 1 : 0; out.push(r); } }));
     return { results: out };
   },
   'POST /auto': async () => { loadAuto(settings.value); return { names: core.auto ? core.auto.size : 0 }; },

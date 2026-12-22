@@ -23,9 +23,13 @@ it does exactly that, without asking anybody.
 - **DNS lists:** many entries as text, as many lists as you like, each with a switch. Write them, paste them or import a
   file. Understood: `wikipedia.org 185.15.58.224`, `wikipedia.org A 185.15.58.224`, `wikipedia.org = 185.15.58.224`,
   output of `dig`, hosts files, tables (CSV), dnsmasq (`address=/…/…`), `*.example.org`, comments with `#`.
-- **Automatic list:** paste names or web addresses (or import a file), and the resolver goes through them, stores where
-  they lead and does so again every 15 minutes to once a day. On request it adds what your devices ask most (top 100 to
-  5,000 from the query log). At most 10,000 names. If a name cannot be looked up, its last known answer stays; if nobody
+- **Automatic list:** looks up names before anyone asks, stores where they lead and does so again every 15 minutes to once
+  a day. The names come from three sources: popular websites of your country or worldwide (top 100 to 5,000, without adult
+  and gambling sites), what your devices ask most (from the query log), and names, web addresses or a file you enter. At
+  most 10,000 names. It only looks up addresses, it never opens the websites. A name in use is looked up again in the
+  background as soon as its answer runs out. The list of popular websites is the Chrome User Experience Report (Google, CC
+  BY 4.0), downloaded weekly from GitHub ([world](https://github.com/zakird/crux-top-lists),
+  [countries](https://github.com/InternetHealthReport/crux-top-lists-country)). If a name cannot be looked up, its last known answer stays; if nobody
   refreshes the list any more, a real lookup goes first and the list only helps out when that fails.
 - **What the resolver remembers:** the answers in the cache; "Keep" makes one an entry of your own.
 
@@ -123,7 +127,7 @@ Needs Node 26 (the version in the containers). `engine.js` and `server.js` run o
 ## Verified and not verified
 
 Verified on a Mac with Node 26 and the real Unbound 1.26.3, from the packed archive:
-- 36 automated tests, among them panel and engine as two processes with real sockets.
+- 39 automated tests, among them panel and engine as two processes with real sockets.
 - Recursion, DNSSEC (signed, forged), forwarding to all 16 suggested servers over plain DNS, TLS and HTTPS, a dead server
   first in the list, Unbound killed and started again.
 - Groups, regex, services, safe search, CNAME inspection, schedules, encrypted DNS for devices, time server.

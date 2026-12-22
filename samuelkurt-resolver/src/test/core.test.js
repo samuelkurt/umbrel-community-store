@@ -163,6 +163,24 @@ test('automatic list: quick answers, but never past blocking, safe search or a r
   assert.equal((await w.ask('site.org')).text, '1.1.1.1');
 });
 
+test('automatic list: what is in use renews itself in the background', async () => {
+  const at = Date.now() - 120e3; const e = (a, ttl) => ({ a: [a], aaaa: [], cnames: [], ttl, at });
+  const w = await make({}, {}); const renewed = []; let next = async () => ({ ...e('2.2.2.2', 30), at: Date.now() });
+  w.core.renew = (n) => { renewed.push(n); return next(n); };
+  const load = () => w.core.setAuto({ 'moves.org': e('1.1.1.1', 30), 'stays.org': e('1.1.1.3', 3600) }, 3600e3);
+  const settle = () => new Promise((r) => setTimeout(r, 5));
+  load();
+  assert.equal((await w.ask('moves.org')).text, '1.1.1.1', 'answers at once'); await w.ask('stays.org'); await settle();
+  assert.deepEqual([renewed, (await w.ask('moves.org')).text], [['moves.org'], '2.2.2.2']);
+  load(); await settle();
+  assert.equal((await w.ask('moves.org')).text, '2.2.2.2', 'an older file does not undo that');
+  w.core.setAuto(null); load(); next = async () => { throw new Error('down'); };
+  await w.ask('moves.org'); await settle();
+  assert.equal((await w.ask('moves.org')).text, '1.1.1.1', 'the lookup fails: the stored answer stays'); await settle();
+  next = async () => null; await w.ask('moves.org'); await settle();
+  assert.ok(!w.core.auto.has('moves.org'), 'the name is gone');
+});
+
 test('forged answers are refused, never replaced by a fallback; failures use the last known answer', async () => {
   const zone = { ...Z, 'forged.com A': 'FORGED', 'broken.com A': 'SERVFAIL' };
   const { ask, core } = await make({ upstream: { mode: 'recursive', fallback: true, servers: [{ address: '192.0.2.1' }] } }, zone);
