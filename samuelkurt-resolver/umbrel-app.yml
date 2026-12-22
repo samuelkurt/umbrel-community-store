@@ -4,7 +4,7 @@ name: Home Resolver
 tagline: DNS for your whole home, blocks ads and trackers
 icon: https://raw.githubusercontent.com/samuelkurt/umbrel-community-store/main/samuelkurt-resolver/icon.svg
 category: networking
-version: "0.3.0"
+version: "0.4.0"
 port: 3990
 description: >-
   Your own DNS server on your Umbrel, for every device at home. It looks names
@@ -19,8 +19,8 @@ description: >-
 
 
   The dashboard and the query log show which device asked for what and why
-  something was blocked, with one click to allow or block it. Local names,
-  DHCP, a time server, encrypted DNS for your devices, an API for Home
+  something was blocked, with one click to allow or block it. Your own DNS
+  answers (a name and the address it leads to, one by one or as lists), DHCP, a time server, encrypted DNS for your devices, an API for Home
   Assistant, backup, and an import from Pi-hole are included.
 
 
@@ -35,8 +35,13 @@ repo: https://github.com/samuelkurt/umbrel-community-store
 support: https://github.com/samuelkurt/umbrel-community-store/issues
 gallery: []
 releaseNotes: >-
-  0.3.0: Fixed: devices that ask over IPv6 were refused, so phones often had no internet with version 0.2. Fixed: slow
-  first lookups got no answer. New DNS engine with what Pi-hole can do: dashboard and searchable query log, groups and
+  0.4.0: New page "Local DNS": your own answers, for example wikipedia.org in A is 185.15.58.224. Single entries, or whole
+  lists you write or import (hosts file, table, dig output). Fixed: false alarm about port 53 with Tailscale; mail records of
+  a name with an own address got lost.
+
+
+  0.3.0: Fixed: devices that ask over IPv6 were refused, so phones often had no internet with version 0.2. Fixed: slow first
+  lookups got no answer. New DNS engine with what Pi-hole can do: dashboard and searchable query log, groups and
   devices, regular expressions, privacy levels, rate limit, CNAME inspection, DHCP server, conditional forwarding, Pi-hole
   import. Also new: forwarding over HTTPS and TLS, safe search, blocked services, times without internet, encrypted DNS
   for devices, API with tokens, a check-up that tests everything. Your settings and lists from 0.2 are taken over. The

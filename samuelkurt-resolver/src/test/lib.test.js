@@ -19,6 +19,7 @@ const dhcp = require('../lib/dhcp');
 const ntp = require('../lib/ntp');
 const unbound = require('../lib/unbound');
 const { importPihole, toml } = require('../lib/importer');
+const { parseRecords } = require('../lib/records');
 const { safeSearchTarget, SERVICES, UPSTREAMS } = require('../lib/catalog');
 
 const tmp = (t) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'hr-')); t.after(() => fs.rmSync(d, { recursive: true, force: true })); return d; };
@@ -159,11 +160,11 @@ const IFACES = {
   lo: [{ address: '127.0.0.1', family: 'IPv4', internal: true, cidr: '127.0.0.1/8' }],
   eth0: [{ address: '192.168.178.50', family: 'IPv4', internal: false, cidr: '192.168.178.50/24' }, { address: 'fe80::1', family: 'IPv6', internal: false, cidr: 'fe80::1/64' }, { address: 'fd00::50', family: 'IPv6', internal: false, cidr: 'fd00::50/64' }, { address: '2a02:810d:1:2::50', family: 'IPv6', internal: false, cidr: '2a02:810d:1:2::50/128' }],
   docker0: [{ address: '172.17.0.1', family: 'IPv4', internal: false, cidr: '172.17.0.1/16' }], 'br-0123456789ab': [{ address: '10.21.0.1', family: 'IPv4', internal: false, cidr: '10.21.0.1/16' }],
-  'umbrel-vm': [{ address: '10.203.0.1', family: 'IPv4', internal: false, cidr: '10.203.0.1/24' }], tailscale0: [{ address: '100.101.102.103', family: 'IPv4', internal: false, cidr: '100.101.102.103/32' }],
+  'umbrel-vm': [{ address: '10.203.0.1', family: 'IPv4', internal: false, cidr: '10.203.0.1/24' }], tailscale0: [{ address: '100.101.102.103', family: 'IPv4', internal: false, cidr: '100.101.102.103/32' }, { address: 'fe80::cc94:bdb:f9d6:35f0', family: 'IPv6', internal: false, cidr: 'fe80::cc94:bdb:f9d6:35f0/64' }],
 };
 test('network: where to listen, who is at home', () => {
   const s = defaults();
-  assert.deepEqual(netinfo.listenAddresses(s, netinfo.detect(IFACES)).map((a) => `${a.kind} ${a.bind}`), ['lan 192.168.178.50', 'ula fd00::50', 'link fe80::1%eth0', 'global 2a02:810d:1:2::50', 'tailscale 100.101.102.103']);
+  assert.deepEqual(netinfo.listenAddresses(s, netinfo.detect(IFACES)).map((a) => `${a.kind} ${a.bind}`), ['lan 192.168.178.50', 'ula fd00::50', 'link fe80::1%eth0', 'global 2a02:810d:1:2::50', 'tailscale 100.101.102.103'], "not on Tailscale's fe80 address: it cannot be bound (false alarm in 0.3.0)");
   assert.ok(netinfo.subnets(IFACES).includes('2a02:810d:1:2::50/64'), 'a single public address stands for the home network around it');
   // umbrelOS moves the address to this bridge when Machines joins the home network
   assert.equal(netinfo.listenAddresses(s, netinfo.detect({ 'umbrel-lan': IFACES.eth0 }))[0].address, '192.168.178.50');
@@ -188,6 +189,14 @@ test('local names', () => {
   assert.equal(l.nameOf('192.168.1.20'), 'nas.home.arpa');
   assert.equal(l.nameOf('192.168.1.77'), 'tv.home.arpa');
   assert.ok(l.isHome('unknown.home.arpa') && !l.isHome('home.arpa.example.com'));
+});
+
+test('DNS lists: every usual way to write a line', () => {
+  const p = parseRecords(['\uFEFF# my list', 'wikipedia.org 185.15.58.224', 'wikipedia.org A 185.15.58.224', 'de.wikipedia.org. 3600 IN A 185.15.58.224 ; from dig', 'a.example.org = 10.0.0.1', 'b.example.org -> 10.0.0.2', 'c.example.org,A,10.0.0.3', '"d.example.org";"10.0.0.4"', '10.0.0.5 e.example.org e2.example.org # hosts file', '127.0.0.1 localhost', '*.apps.example.org 10.0.0.6', 'www.f.example.org CNAME f.example.org.', 'h.example.org AAAA 2001:db8::1', 'i.example.org MX 10 mail.example.org', 'j.example.org TXT "v=x # y"', 'k.example.org 10.0.0.7, 10.0.0.8', 'address=/l.example.org/10.0.0.9', 'nas 10.0.0.12', 'hello world', 'p.example.org A 999.1.1.1'].join('\r\n'));
+  assert.deepEqual(p.records.map((r) => `${r.name} ${r.type} ${r.value}`), ['wikipedia.org A 185.15.58.224', 'de.wikipedia.org A 185.15.58.224', 'a.example.org A 10.0.0.1', 'b.example.org A 10.0.0.2', 'c.example.org A 10.0.0.3', 'd.example.org A 10.0.0.4', 'e.example.org A 10.0.0.5', 'e2.example.org A 10.0.0.5', '*.apps.example.org A 10.0.0.6', 'www.f.example.org CNAME f.example.org', 'h.example.org AAAA 2001:db8::1', 'i.example.org MX 10 mail.example.org', 'j.example.org TXT v=x # y', 'k.example.org A 10.0.0.7', 'k.example.org A 10.0.0.8', 'l.example.org A 10.0.0.9', '*.l.example.org A 10.0.0.9', 'nas A 10.0.0.12']);
+  assert.equal(p.records[1].ttl, 3600);
+  assert.equal(p.skipped, 2);
+  assert.match(p.samples[1], /"999\.1\.1\.1" is not an IPv4 address/);
 });
 
 test('cache: expiry, old answers, size', () => {

@@ -16,6 +16,8 @@ const { STATUS_ID } = require('./db');
 
 const CHECK_ZONE = 'hr-check.home.arpa';
 const PRIVATE = new NetSet(['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10', 'fc00::/7', 'fe80::/10']);
+// What decides where a device connects. The rest of a name (mail, texts, ...) is another matter.
+const ADDRESS = new Set([TYPES.A, TYPES.AAAA, TYPES.HTTPS, TYPES.SVCB, TYPES.CNAME, TYPES.ANY]);
 const plainIp = (ip) => { const i = ip.indexOf('%'); const a = i === -1 ? ip : ip.slice(0, i); return a.startsWith('::ffff:') && net.isIPv4(a.slice(7)) ? a.slice(7) : a; };
 
 class Core {
@@ -40,7 +42,7 @@ class Core {
   }
 
   // Takes over settings and lists in one go. Lookups go on with the old state until everything is loaded.
-  async configure(settings, { lists = [], leases = [] } = {}) {
+  async configure(settings, { lists = [], leases = [], dns = [] } = {}) {
     const on = settings.blocking.lists.concat(settings.blocking.custom).filter((l) => l.enabled);
     // a pause or a new local name must not read a million names again
     const key = JSON.stringify([on.map((l) => [l.id, l.name, l.kind, l.groups, l.updatedAt, l.format]), settings.rules, settings.groups]);
@@ -49,6 +51,7 @@ class Core {
     const lookupsChanged = !this.settings || JSON.stringify([this.settings.upstream, this.settings.forwardZones, this.settings.groups.map((g) => [g.safeSearch, g.upstream]), this.settings.rebindProtection, this.settings.rebindExceptions]) !== JSON.stringify([settings.upstream, settings.forwardZones, settings.groups.map((g) => [g.safeSearch, g.upstream]), settings.rebindProtection, settings.rebindExceptions]);
     this.settings = settings;
     this.matcher = matcher;
+    this.dns = dns;
     this.setLeases(leases);
     this.cache.configure(settings.cache);
     if (lookupsChanged) { this.cache.clear(); for (const p of this.pools.values()) p.close(); this.pools.clear(); }
@@ -57,7 +60,7 @@ class Core {
     this.clients.clear();
     this.setNetworks(this.subnets || []);
   }
-  setLeases(leases) { this.leases = leases; this.local = new LocalNames(this.settings, leases); this.clients.clear(); }
+  setLeases(leases) { this.leases = leases; this.local = new LocalNames(this.settings, leases, this.dns); this.clients.clear(); }
   setNetworks(subnets) {
     this.subnets = subnets;
     if (this.settings) this.nets = new NetSet([...(this.settings.access.local ? subnets : []), ...this.settings.access.networks]);
@@ -160,9 +163,12 @@ class Core {
       return { status: 'local', quiet: true, reply: this.synth(q, 'null', 1), rcode: 0 };
     }
 
-    const own = this.local.lookup(name, type, meta.local && plainIp(meta.local));
-    if (own && !own.cname) return { status: 'local', reply: this.localReply(q, own.answers), rcode: 0 };
-    if (own) return this.follow(q, own.answers, own.cname, c, st, { status: 'local' });
+    let own = this.local.lookup(name, type, meta.local && plainIp(meta.local));
+    // You set the address of a name on the internet: then it has exactly this address, but its mail servers, texts and so
+    // on still come from the internet.
+    if (own && !own.answers.length && !own.cname && !ADDRESS.has(type) && name.includes('.') && !this.local.isHome(name)) own = null;
+    if (own && !own.cname) return { status: 'local', via: own.from, reply: this.localReply(q, own.answers), rcode: 0 };
+    if (own) return this.follow(q, own.answers, own.cname, c, st, { status: 'local', via: own.from, ref: own.cname });
 
     if (st.offline && !this.local.isHome(name)) return this.block(q, { source: 'schedule', label: `${st.offline.group}: offline ${st.offline.from}–${st.offline.to}`, reply: 'nxdomain' });
 
@@ -189,7 +195,7 @@ class Core {
 
     if (st.profile.safeSearch) {
       const safe = safeSearchTarget(name);
-      if (safe) return this.follow(q, [{ name: null, type: 'CNAME', ttl: 300, data: wire.rdata('CNAME', safe) }], safe, c, st, { status: 'local', via: 'Safe search', ref: safe });
+      if (safe) return this.follow(q, [{ name: null, type: 'CNAME', ttl: 300, data: wire.rdata('CNAME', safe) }], safe, c, st, { status: 'local', via: 'Safe search', ref: safe }, true);
     }
 
     const r = await this.lookup(q, st.profile);
@@ -236,11 +242,11 @@ class Core {
   localReply(q, answers) { return answers.length ? wire.buildAnswer(q, { aa: true, answers }) : this.none(q, 0); }
 
   // The rest of an alias that leads out of the house (your CNAME records, safe search)
-  async follow(q, answers, target, c, st, info) {
-    if (q.type !== TYPES.A && q.type !== TYPES.AAAA) return { ...info, reply: this.localReply(q, info.via ? [] : answers), rcode: 0 };
+  async follow(q, answers, target, c, st, info, safe = false) {
+    if (q.type !== TYPES.A && q.type !== TYPES.AAAA) return { ...info, reply: this.localReply(q, safe ? [] : answers), rcode: 0 };
     const packet = wire.buildQuery(target, q.type);
     const inner = wire.parseQuery(packet);
-    const r = info.via ? await this.lookup(inner, st.profile) : await this.answer(inner, c, st, {}); // your own alias: its target follows the rules too
+    const r = safe ? await this.lookup(inner, st.profile) : await this.answer(inner, c, st, {}); // your own alias: its target follows the rules too
     const more = r.info ? r.info.addresses.map((ip) => ({ name: target, type: q.type, ttl: Math.min(300, r.info.minTtl), data: wire.ipBytes(ip) })) : [];
     return { ...info, reply: wire.buildAnswer(q, { answers: [...answers, ...more] }), rcode: 0 };
   }
@@ -336,7 +342,7 @@ class Core {
     return {
       client: { ip, name: c.name, mac: c.mac, groups: c.groups.map((g) => (this.settings.groups.find((x) => x.id === g) || {}).name).filter(Boolean) },
       active: blockingActive(this.settings) && !st.pause, offline: st.offline ? `${st.offline.from}–${st.offline.to}` : null,
-      local: !!this.local.records(name), zone: (this.zoneFor(name) || {}).server || null, special: (this.special(name) || {}).label || null,
+      local: (this.local.records(name) || {}).from || null, zone: (this.zoneFor(name) || {}).server || null, special: (this.special(name) || {}).label || null,
       decision: this.matcher.decide(name, t, st.profile), reasons: this.matcher.explain(name, wire.typeName(t), st.profile),
       safeSearch: st.profile.safeSearch ? safeSearchTarget(name) : null,
     };

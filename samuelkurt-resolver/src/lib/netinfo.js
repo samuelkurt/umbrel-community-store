@@ -12,9 +12,9 @@ const isTailscale = (ip, iface = '') => /^tailscale|^ts\d/.test(iface) || /^100\
 
 function kindOf(address, family, internal, iface) {
   if (internal) return 'loopback';
+  if (/^fe[89ab]/i.test(address)) return 'link'; // never changes, only valid on this network. First: Tailscale's interface has one, too
   if (isTailscale(address, iface)) return 'tailscale';
   if (family === 4) return 'lan';
-  if (/^fe[89ab]/i.test(address)) return 'link'; // never changes, only valid on this network
   return /^f[cd]/i.test(address) ? 'ula' : 'global'; // global: public, changes when the provider changes the prefix
 }
 
@@ -26,7 +26,6 @@ function detect(ifaces = os.networkInterfaces()) {
     for (const a of addrs || []) {
       const family = a.family === 'IPv6' || a.family === 6 ? 6 : 4;
       const kind = kindOf(a.address, family, a.internal, iface);
-      if (kind === 'link' && isTailscale('', iface)) continue;
       out.push({ iface, address: a.address, bind: kind === 'link' ? `${a.address}%${iface}` : a.address, family, cidr: a.cidr || null, kind });
     }
   }

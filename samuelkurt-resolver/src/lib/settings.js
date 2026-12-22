@@ -6,10 +6,10 @@ const crypto = require('node:crypto');
 const { normDomain, isIp, normCidr, normMac, parseServer, formatServer, parseUpstream, lines, parseRegex, checkRegex, NetSet } = require('./validate');
 const { LISTS, UPSTREAMS, SERVICES } = require('./catalog');
 const { writeFile } = require('./lists');
+const { checkRecord, RECORD_TYPES } = require('./records');
 
 const SCHEMA = 3;
 const PRIVATE_NETS = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7', 'fe80::/10'];
-const RECORD_TYPES = ['A', 'AAAA', 'CNAME', 'TXT', 'MX', 'SRV', 'PTR'];
 
 function defaults() {
   return {
@@ -28,6 +28,7 @@ function defaults() {
     ecs: false,
     routerNames: true, // ask the router what a device is called
     records: [],
+    dnsLists: [],
     forwardZones: [],
     special: { mozilla: true, relay: true, ddr: true },
     rateLimit: { count: 1000, seconds: 60 },
@@ -132,25 +133,14 @@ function normalise(input, { strict = false } = {}) {
   out.bogusPriv = bool(s.bogusPriv, true);
   out.ecs = bool(s.ecs, false);
   out.routerNames = bool(s.routerNames, true);
-  out.records = each(s.records, (r) => {
-    const type = String(r.type || '').toUpperCase();
-    if (!RECORD_TYPES.includes(type)) { bad(`Records of type ${r.type} are not supported`); return null; }
-    let raw = text(r.name, 260);
-    if (type === 'PTR' && isIp(raw)) raw = require('./wire').reverseName(raw);
-    const wild = raw.startsWith('*.');
-    const name = normDomain(wild ? raw.slice(2) : raw, { allowSingleLabel: true });
-    if (!name) { bad(`Not a valid name: ${r.name}`); return null; }
-    let value = text(r.value, 2000);
-    if ((type === 'A' && !(isIp(value) && !value.includes(':'))) || (type === 'AAAA' && !(isIp(value) && value.includes(':')))) { bad(`${r.name}: "${value}" is not an ${type === 'A' ? 'IPv4' : 'IPv6'} address`); return null; }
-    if (type === 'CNAME' || type === 'PTR') { value = normDomain(value, { allowSingleLabel: true }); if (!value) { bad(`${r.name}: "${r.value}" is not a valid target name`); return null; } }
-    if (type === 'CNAME' && value === name) { bad(`${r.name} cannot point to itself`); return null; }
-    if (type === 'MX' && !/^\d{1,5}\s+\S+$/.test(value)) { bad(`${r.name}: write MX like "10 mail.home.arpa"`); return null; }
-    if (type === 'SRV' && !/^\d{1,5}\s+\d{1,5}\s+\d{1,5}\s+\S+$/.test(value)) { bad(`${r.name}: write SRV like "0 5 5060 sip.home.arpa" (priority, weight, port, host)`); return null; }
-    if ((type === 'MX' || type === 'SRV') && (value.split(/\s+/).slice(0, -1).some((n) => Number(n) > 65535) || !normDomain(value.split(/\s+/).pop(), { allowSingleLabel: true }))) { bad(`${r.name}: "${value}" is not valid`); return null; }
-    if (type === 'TXT' && !value) { bad(`${r.name}: the text is empty`); return null; }
-    return { type, name: wild ? `*.${name}` : name, value, ttl: int(r.ttl, 0, 604800, 300) };
+  out.records = each(s.records, (r) => { try { return checkRecord(r); } catch (e) { bad(e.message); return null; } });
+  for (const r of out.records) if (r.type === 'CNAME' && out.records.some((x) => x !== r && x.name === r.name)) bad(`${r.name} is an alias (CNAME), so it cannot have other answers as well`);
+  // whole lists of answers; the text is in data/dns/<id>.txt
+  out.dnsLists = each(s.dnsLists, (l) => {
+    if (!/^d[a-f0-9]{11}$/.test(l.id)) { bad('A DNS list has no valid id'); return null; }
+    if (!text(l.name)) { bad('Give the list a name'); return null; }
+    return { id: l.id, name: text(l.name, 80), enabled: bool(l.enabled, true), count: int(l.count, 0, 1e9, 0), skipped: int(l.skipped, 0, 1e9, 0), updatedAt: text(l.updatedAt) || null };
   });
-  for (const r of out.records) if (r.type === 'CNAME' && out.records.some((x) => x !== r && x.name === r.name)) { bad(`${r.name} has a CNAME, so it cannot have other records as well`); }
   out.forwardZones = each(s.forwardZones, (z) => {
     const domain = z.domain ? normDomain(String(z.domain), { allowSingleLabel: true }) : null;
     const cidr = z.network ? normCidr(String(z.network)) : null;

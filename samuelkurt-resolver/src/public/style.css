@@ -193,7 +193,7 @@ select.kind { width: auto; padding: 4px 8px; }
 .btnlike.small { padding: 4px 9px; font-size: 13px; }
 .btnlike:hover { filter: brightness(1.12); }
 .btnlike input[type=file] { display: none; }
-#add select { width: auto; }
+#add.row select { width: auto; }
 .kv select { width: auto; padding: 4px 8px; font-size: 13px; }
 /* selects inside a row of controls keep their natural width */
 .row > select, .row select { width: auto; }
@@ -283,7 +283,17 @@ summary { cursor: pointer; }
   table.t { font-size: 14px; }
 }
 tr.detail .row { margin-top: 10px; }
-#add input[name=name] { width: 190px; }
+#add.row input[name=name] { width: 190px; }
 .row.end { flex-wrap: nowrap; }
 .row.end input[type=number] { width: 84px; }
 .opt .ctl { width: 240px; }
+
+/* local DNS: "when a device asks for ... in ... answer ..." */
+.answerform { display: grid; grid-template-columns: minmax(0, 3fr) minmax(130px, 1.6fr) minmax(0, 3fr) auto; gap: 10px; align-items: end; }
+.answerform label { font-size: 13px; color: var(--muted); }
+.answerform input, .answerform select { display: block; width: 100%; margin-top: 4px; color: var(--fg); }
+.answerform button { height: 41px; }
+.head.tight input[type=search] { width: 220px; }
+#done .notice { margin: 12px 0 0; }
+#efile + *, .editor details { margin: 8px 0; }
+@media (max-width: 760px) { .answerform { grid-template-columns: 1fr; } }

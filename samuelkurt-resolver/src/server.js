@@ -8,6 +8,7 @@ const path = require('node:path');
 const { Settings, normalise, defaults, newId, SCHEMA, blockingActive } = require('./lib/settings');
 const { LISTS, UPSTREAMS, SERVICES } = require('./lib/catalog');
 const lists = require('./lib/lists');
+const { checkRecord, parseRecords } = require('./lib/records');
 const { QueryDb, STATUS } = require('./lib/db');
 const { importPihole } = require('./lib/importer');
 const { mobileconfig } = require('./lib/profile');
@@ -218,6 +219,42 @@ const routes = {
   },
   'DELETE custom/:id': async ({ id }) => { const r = await change((s) => { s.blocking.custom = s.blocking.custom.filter((c) => c.id !== id); }); store.remove(id); return r; },
 
+  // your own answers: single entries ...
+  'POST records': async ({ body }) => {
+    const names = String(body.name || '').split(/[\s,]+/).filter(Boolean);
+    if (!names.length) throw new HttpError(400, 'Enter a name, for example wikipedia.org');
+    let added;
+    try { added = names.flatMap((n) => [n, ...(body.below && !n.startsWith('*.') ? [`*.${n}`] : [])]).flatMap((name) => (/^(A|AAAA)$/i.test(body.type) ? String(body.value || '').split(/[\s,]+/).filter(Boolean) : [body.value]).map((value) => checkRecord({ type: body.type, name, value, ttl: body.ttl }))); } catch (e) { throw new HttpError(400, e.message); }
+    if (!added.length) throw new HttpError(400, 'Enter the answer, for example 185.15.58.224');
+    const same = (a, b) => a.type === b.type && a.name === b.name && a.value === b.value;
+    const r = await change((s) => {
+      if (body.old) s.records = s.records.filter((x) => !same(x, body.old));
+      // an alias and an address exclude each other: the new one counts
+      s.records = s.records.filter((x) => !added.some((a) => same(a, x) || (a.name === x.name && (a.type === 'CNAME') !== (x.type === 'CNAME'))));
+      s.records.push(...added);
+    });
+    return { ...r, added };
+  },
+  'POST records-remove': async ({ body }) => change((s) => { s.records = s.records.filter((x) => !(body.items || []).some((a) => a.type === x.type && a.name === x.name && a.value === x.value)); }),
+  // ... and whole lists
+  'POST dns-lists': async ({ body }) => {
+    if (!String(body.name || '').trim()) throw new HttpError(400, 'Give the list a name');
+    const id = newId('d'); const text = String(body.text || ''); const p = parseRecords(text);
+    store.writeDns(id, text);
+    try { return { ...(await change((s) => { s.dnsLists.push({ id, name: body.name, enabled: true, count: p.records.length, skipped: p.skipped, updatedAt: new Date().toISOString() }); })), id, samples: p.samples }; } catch (e) { store.removeDns(id); throw e; }
+  },
+  'GET dns-lists/:id': async ({ id }) => { const l = need(settings.value.dnsLists.find((x) => x.id === id), 'The list'); const text = store.readDns(id); const p = parseRecords(text); return { ...l, text, samples: p.samples, records: p.records.slice(0, 500), count: p.records.length }; },
+  'PUT dns-lists/:id': async ({ body, id }) => {
+    const l = { ...need(settings.value.dnsLists.find((x) => x.id === id), 'The list') };
+    const before = store.readDns(id);
+    for (const k of ['name', 'enabled']) if (k in body) l[k] = body[k];
+    let samples = [];
+    if (typeof body.text === 'string') { const p = parseRecords(body.text); store.writeDns(id, body.text); Object.assign(l, { count: p.records.length, skipped: p.skipped, updatedAt: new Date().toISOString() }); samples = p.samples; }
+    try { return { ...(await change((s) => { s.dnsLists = s.dnsLists.map((x) => (x.id === id ? l : x)); })), samples }; } catch (e) { store.writeDns(id, before); throw e; }
+  },
+  'DELETE dns-lists/:id': async ({ id }) => { const r = await change((s) => { s.dnsLists = s.dnsLists.filter((x) => x.id !== id); }); store.removeDns(id); return r; },
+  'GET cache': async ({ query }) => engine('GET', `/cache?${new URLSearchParams({ q: String(query.q || '').toLowerCase(), limit: String(query.limit || 100) })}`),
+
   // rules, groups, devices
   'POST rules': async ({ body }) => change((s) => {
     const values = (body.type === 'regex' ? String(body.value || '').split(/\r?\n/) : String(body.value || '').split(/[\s,]+/)).map((v) => v.trim()).filter(Boolean);
@@ -283,12 +320,13 @@ const routes = {
   'GET device-check': async ({ query, req }) => ({ ...(await engine('GET', `/check?token=${encodeURIComponent(query.token || '')}`)), browser: String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || null }),
 
   // backup, import, reset
-  'GET backup': async () => ({ app: 'home-resolver', version: VERSION, exportedAt: new Date().toISOString(), settings: settings.value, custom: Object.fromEntries(settings.value.blocking.custom.map((c) => [c.id, store.readCustom(c.id)])) }),
+  'GET backup': async () => ({ app: 'home-resolver', version: VERSION, exportedAt: new Date().toISOString(), settings: settings.value, custom: Object.fromEntries(settings.value.blocking.custom.map((c) => [c.id, store.readCustom(c.id)])), dns: Object.fromEntries(settings.value.dnsLists.map((l) => [l.id, store.readDns(l.id)])) }),
   'POST restore': async ({ body }) => {
     if (body.app !== 'home-resolver' || !body.settings) throw new HttpError(400, 'This is not a backup of Home Resolver');
     const next = normalise(body.settings);
     next.blocking.custom = next.blocking.custom.map((c) => saveCustom(c, String((body.custom || {})[c.id] || '')));
     next.blocking.lists = next.blocking.lists.map((l) => (store.has(l.id) ? l : { ...l, format: null, checkedAt: null }));
+    next.dnsLists = next.dnsLists.map((l) => { store.writeDns(l.id, String((body.dns || {})[l.id] || '')); return { ...l, updatedAt: new Date().toISOString() }; });
     const r = await change(() => next);
     const due = listsDue();
     if (due) updateLists(due).catch((e) => console.error(`lists: ${e.message}`));
@@ -301,7 +339,7 @@ const routes = {
     if (due) updateLists(due).catch((e) => console.error(`lists: ${e.message}`));
     return { ...r, report };
   },
-  'POST reset': async () => change(() => { const d = defaults(); const b = settings.value.blocking; const off = (l) => ({ ...l, enabled: false, groups: [0] }); return { ...d, timezone: settings.value.timezone, blocking: { ...d.blocking, lists: b.lists.map(off), custom: b.custom.map(off) } }; }),
+  'POST reset': async () => change(() => { const d = defaults(); const b = settings.value.blocking; const off = (l) => ({ ...l, enabled: false, groups: [0] }); return { ...d, timezone: settings.value.timezone, dnsLists: settings.value.dnsLists.map((l) => ({ ...l, enabled: false })), blocking: { ...d.blocking, lists: b.lists.map(off), custom: b.custom.map(off) } }; }),
 
   // encrypted DNS and access from outside the panel
   'PUT tls': async ({ body }) => {

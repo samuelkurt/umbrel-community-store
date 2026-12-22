@@ -85,7 +85,7 @@ function writeFile(file, text) {
 
 // data/blocklists/<id>.txt: ready for the engine. data/custom/<id>.txt: your own lists as you wrote them.
 class ListStore {
-  constructor(dataDir) { this.dir = path.join(dataDir, 'blocklists'); this.customDir = path.join(dataDir, 'custom'); }
+  constructor(dataDir) { this.dir = path.join(dataDir, 'blocklists'); this.customDir = path.join(dataDir, 'custom'); this.dnsDir = path.join(dataDir, 'dns'); }
   file(id) { return path.join(this.dir, `${id}.txt`); }
   has(id) { return fs.existsSync(this.file(id)); }
   write(id, entries) { writeFile(this.file(id), entries.length ? `${entries.join('\n')}\n` : ''); }
@@ -98,6 +98,11 @@ class ListStore {
     this.write(id, p.entries);
     return { count: p.entries.length, skipped: p.skipped, samples: p.samples };
   }
+  // data/dns/<id>.txt: your DNS lists (name and answer), as you wrote them
+  dnsFile(id) { return path.join(this.dnsDir, `${id}.txt`); }
+  readDns(id) { try { return fs.readFileSync(this.dnsFile(id), 'utf8'); } catch { return ''; } }
+  writeDns(id, text) { writeFile(this.dnsFile(id), text); }
+  removeDns(id) { fs.rmSync(this.dnsFile(id), { force: true }); }
   remove(id) { fs.rmSync(this.file(id), { force: true }); fs.rmSync(path.join(this.customDir, `${id}.txt`), { force: true }); }
   // drop files of lists that are gone
   prune(ids) {

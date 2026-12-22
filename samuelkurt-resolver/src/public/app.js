@@ -102,7 +102,7 @@ const ICON = {
   tools: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>', check: '<path d="M3 12h4l3-8 4 16 3-8h4"/>', settings: '<path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/>',
 };
 // [id, label] or a section title
-const PAGES = [['home', 'Dashboard'], ['log', 'Query log'], ['connect', 'Connect devices'], 'Blocking', ['lists', 'Lists'], ['rules', 'Domains'], ['groups', 'Groups and devices'], 'DNS', ['upstream', 'Resolver'], ['names', 'Local names'], ['dhcp', 'DHCP'], 'System', ['tools', 'Tools'], ['check', 'Check-up'], ['settings', 'Settings']];
+const PAGES = [['home', 'Dashboard'], ['log', 'Query log'], ['connect', 'Connect devices'], 'Blocking', ['lists', 'Lists'], ['rules', 'Domains'], ['groups', 'Groups and devices'], 'DNS', ['upstream', 'Resolver'], ['names', 'Local DNS'], ['dhcp', 'DHCP'], 'System', ['tools', 'Tools'], ['check', 'Check-up'], ['settings', 'Settings']];
 const MOVED = { overview: 'home', activity: 'log', blocking: 'lists', test: 'tools' }; // addresses of older versions
 const VIEWS = {};
 let refresher = null;

@@ -25,12 +25,12 @@ function world(zone, delay = {}) {
   };
   return { asked, recursor };
 }
-async function make(patch, zone = {}, { delay, lists = [], subnets = ['192.168.1.0/24', '2a02:810d:1:2::/64'], now } = {}) {
+async function make(patch, zone = {}, { delay, lists = [], dns = [], subnets = ['192.168.1.0/24', '2a02:810d:1:2::/64'], now } = {}) {
   const w = world(zone, delay); const rows = []; const notes = [];
   const core = new Core({ recursor: w.recursor, log: (r) => rows.push(r), notice: (code, text, key) => notes.push({ code, text, key }), ...(now ? { now } : {}) });
   core.setNetworks(subnets);
   const s = normalise({ ...defaults(), ...patch }, { strict: true });
-  await core.configure(s, { lists });
+  await core.configure(s, { lists, dns });
   const ask = async (name, type = 'A', from = '192.168.1.23', opt = {}) => {
     const reply = await core.handle(wire.buildQuery(name, type, { id: 5, ...opt }), { ip: from, proto: opt.proto || 'udp', local: '192.168.1.2' });
     if (!reply) return null;
@@ -119,6 +119,26 @@ test('names that stay at home, and special names', async () => {
   assert.deepEqual([(await ask('_dns.resolver.arpa', 'SVCB')).rcode, (await ask('_dns.resolver.arpa', 'SVCB')).answer.length], ['NOERROR', 0]);
   assert.deepEqual(asked, [], 'none of these left the house');
   assert.equal((await ask('resolver.home.arpa')).text, '192.168.1.2', 'the address the device used');
+});
+
+test('your own answers: wikipedia.org in A is 185.15.58.224', async () => {
+  const records = [{ type: 'A', name: 'wikipedia.org', value: '185.15.58.224' }, { type: 'CNAME', name: 'my.example.org', value: 'ads.com' }];
+  const { checkRecord } = require('../lib/records');
+  const dns = [{ name: 'Mine', records: [['wikipedia.org', '9.9.9.9'], ['*.wikipedia.org', '185.15.58.225'], ['ads.com', '10.0.0.1']].map(([name, value]) => checkRecord({ type: 'A', name, value })) }, { name: 'Second', records: [checkRecord({ type: 'A', name: 'ads.com', value: '10.0.0.2' })] }];
+  const lists = [{ id: 'aaaaaaaaaaaa', entries: ['wikipedia.org', 'ads.com'] }];
+  const blocking = { ...defaults().blocking, lists: [{ id: 'aaaaaaaaaaaa', url: 'https://e.com/l', name: 'Block' }] };
+  const { ask, asked } = await make({ records, blocking }, { 'wikipedia.org TXT': [], 'wikipedia.org A': ['1.1.1.1'], 'wikipedia.org AAAA': ['2001:db8::9'] }, { lists, dns });
+  const a = await ask('wikipedia.org');
+  assert.deepEqual([a.text, a.status, a.row.via, a.answer[0].ttl], ['185.15.58.224', 'local', 'Local DNS', 60]);
+  assert.deepEqual([(await ask('wikipedia.org', 'AAAA')).answer.length, (await ask('wikipedia.org', 'HTTPS')).answer.length], [0, 0], 'no other address that leads past the answer');
+  assert.deepEqual([(await ask('de.wikipedia.org')).text, (await ask('de.wikipedia.org')).row.via], ['185.15.58.225', 'Mine']);
+  assert.equal((await ask('ads.com')).text, '10.0.0.1', 'the first list counts, and before every blocklist');
+  assert.deepEqual((await ask('my.example.org')).answer.map((x) => x.data), ['ads.com', '10.0.0.1']);
+  assert.deepEqual(asked, [], 'nobody else was asked');
+  // 'wikipedia.org' is also on a blocklist here, so for the other records take one that is not
+  const free = await make({ records }, { 'wikipedia.org TXT': [] }, {});
+  await free.ask('wikipedia.org', 'TXT');
+  assert.deepEqual(free.asked, ['wikipedia.org TXT'], 'mail and text records still come from the internet');
 });
 
 test('forged answers are refused, never replaced by a fallback; failures use the last known answer', async () => {

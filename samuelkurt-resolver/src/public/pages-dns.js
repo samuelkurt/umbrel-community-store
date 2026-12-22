@@ -56,22 +56,48 @@ VIEWS.upstream = async () => {
   draw();
 };
 
-/* ---------------------------------------------------------------- local names */
+/* ---------------------------------------------------------------- local DNS: your own answers */
+
+const RT = [['A', 'A (IPv4 address)'], ['AAAA', 'AAAA (IPv6 address)'], ['CNAME', 'CNAME (another name)'], ['TXT', 'TXT (text)'], ['MX', 'MX (mail server)'], ['SRV', 'SRV (service)'], ['PTR', 'PTR (address to name)']];
+const RHINT = { A: '185.15.58.224', AAAA: '2a02:ec80:300:ed1a::1', CNAME: 'other-name.example.org', TXT: 'any text', MX: '10 mail.example.org', SRV: '0 5 5060 sip.example.org', PTR: 'nas.home.arpa' };
+const LIST_HINT = 'wikipedia.org      A      185.15.58.224\nnas.home.arpa      A      192.168.1.20\n*.apps.home.arpa   A      192.168.1.9\nwww.example.org    CNAME  example.org\n\n# a hosts file works too\n192.168.1.30  printer.home.arpa printer';
 
 VIEWS.names = async () => {
-  const recs = S.records.map((r) => ({ ...r })); const zones = S.forwardZones.map((z) => ({ ...z }));
   const st = await loadState().catch(() => null);
-  const gw = st && st.gateway; const HINT = { A: '192.168.1.20', AAAA: 'fd00::20', CNAME: 'other-name.home.arpa', TXT: 'any text', MX: '10 mail.home.arpa', SRV: '0 5 5060 sip.home.arpa', PTR: 'nas.home.arpa' };
-  const cidr = st && (st.subnets.find((c) => gw && c.startsWith(gw.ip.split('.').slice(0, 2).join('.'))) || null);
+  const zones = S.forwardZones.map((z) => ({ ...z }));
+  const gw = st && st.gateway;
+  const cidr = st && (st.subnets.find((c) => gw && c.startsWith(`${gw.ip.split('.').slice(0, 2).join('.')}.`)) || null);
+  let old = null; // the entry being changed
+  let filter = ''; let editing = null; let openList = null; let done = '';
+  const plain = (r) => r.name.replace(/^\*\./, '');
+  const recs = () => S.records.filter((r) => !filter || r.name.includes(filter) || r.value.toLowerCase().includes(filter)).sort((a, b) => plain(a).localeCompare(plain(b)) || b.name.localeCompare(a.name) || a.type.localeCompare(b.type));
   const draw = () => {
-    const d = S.domain;
+    const d = S.domain; const list = recs();
     $('#main').innerHTML = `
-      ${head('Local names', 'Names for devices at home that the internet does not know.')}
+      ${head('Local DNS', 'Your own answers. When a device asks for one of these names, your resolver returns what you wrote here and asks nobody else. Works for names on the internet and for names at home.')}
+      <div class="card"><h2>${old ? 'Change the entry' : 'Add an entry'}</h2>
+        <form id="add"><div class="answerform">
+          <label>When a device asks for<input type="text" name="name" required placeholder="wikipedia.org" value="${esc(old ? old.name : '')}" spellcheck="false" autocomplete="off" autocapitalize="off"></label>
+          <label>in<select name="type">${options(RT, old ? old.type : 'A')}</select></label>
+          <label>answer<input type="text" name="value" required placeholder="${esc(RHINT[old ? old.type : 'A'])}" value="${esc(old ? old.value : '')}" spellcheck="false" autocomplete="off" autocapitalize="off"></label>
+          <button class="primary">${old ? 'Save' : 'Add'}</button></div>
+          <div class="row spaced-s small">${old ? '' : '<label class="row"><input type="checkbox" name="below"> also for everything below it (de.wikipedia.org, …)</label>'}<span class="grow"></span><button type="button" class="small ghost" id="now">Fill in the answer from the internet</button>${old ? '<button type="button" class="small ghost" id="cancel">Cancel</button>' : ''}</div></form>
+        <div id="done" aria-live="polite">${done}</div>
+      </div>
+      <div class="card"><div class="head tight"><h2>${plural(S.records.length, 'entry', 'entries')}</h2>${S.records.length > 8 ? `<input type="search" id="flt" placeholder="Filter" value="${esc(filter)}">` : ''}</div>
+        ${list.length ? `<table class="t"><thead><tr><th>Name</th><th>Type</th><th>Answer</th><th></th></tr></thead><tbody>${list.map((r) => `<tr data-r="${S.records.indexOf(r)}"><td class="mono wrap">${esc(r.name)}</td><td>${esc(r.type)}</td><td class="mono wrap">${esc(r.value)}</td><td class="acts"><button class="small" data-edit>Change</button> <button class="small ghost" data-del>Remove</button></td></tr>`).join('')}</tbody></table>` : `<p class="empty">${filter ? 'No entry matches.' : 'No entries yet.'}</p>`}
+        <p class="small muted">If you set only an IPv4 address, devices get no IPv6 address for that name, so nothing gets past your answer. Mail and other records of a name on the internet keep working. Your entries win over every blocklist. Devices may remember an old answer for a while.</p></div>
+      <div class="card"><div class="head tight"><h2>DNS lists</h2><button class="small" id="newlist">+ New list</button></div>
+        <p class="small muted">For many names at once: write or paste them, or import a file. One entry per line, name and answer.</p>
+        ${editing ? `<form class="editor" id="editor"><input type="text" id="ename" placeholder="Name of the list" value="${esc(editing.name)}" required aria-label="Name of the list">
+          <textarea id="etext" class="tall spaced-s" spellcheck="false" aria-label="Entries" placeholder="${esc(LIST_HINT)}">${esc(editing.text)}</textarea>
+          ${editing.samples && editing.samples.length ? `<div class="notice warn small">Not usable, please check:<ul>${editing.samples.map((x) => `<li><code>${esc(x)}</code></li>`).join('')}</ul></div>` : ''}
+          <details class="small"><summary>What a line can look like</summary><p><code>wikipedia.org 185.15.58.224</code>, <code>wikipedia.org A 185.15.58.224</code>, <code>wikipedia.org = 185.15.58.224</code>, output of <code>dig</code> (<code>wikipedia.org. 300 IN A 185.15.58.224</code>), hosts files (<code>185.15.58.224 wikipedia.org</code>), tables (<code>wikipedia.org,A,185.15.58.224</code>), dnsmasq (<code>address=/example.org/192.168.1.9</code>). <code>*.example.org</code> stands for everything below a name. <code>#</code> starts a comment.</p></details>
+          <div class="row"><label class="btnlike small">Import a file …<input type="file" id="efile" accept=".txt,.hosts,.conf,.csv,.zone,.list,text/plain,text/csv"></label><span class="grow"></span><button type="button" class="ghost" id="ecancel">Cancel</button><button class="primary" id="esave">${editing.id ? 'Save list' : 'Create list'}</button></div></form>` : ''}
+        ${S.dnsLists.length ? `<table class="t"><thead><tr><th>On</th><th>List</th><th class="num">Entries</th><th></th></tr></thead><tbody>${S.dnsLists.map((l) => `<tr data-l="${l.id}"><td>${switchHtml(`l-${l.id}`, l.enabled, l.name)}</td><td><b>${esc(l.name)}</b> <span class="small muted">changed ${ago(l.updatedAt)}${l.skipped ? ` · <span class="warn-text">${plural(l.skipped, 'line')} not usable</span>` : ''}</span></td><td class="num">${fmt(l.count)}</td><td class="acts"><button class="small" data-show>${openList && openList.id === l.id ? 'Hide' : 'Show'}</button> <button class="small" data-edit>Edit</button> <button class="small ghost" data-del>Delete</button></td></tr>${openList && openList.id === l.id ? `<tr class="detail"><td colspan="4"><div class="scroll"><table class="t"><tbody>${openList.records.map((r) => `<tr><td class="mono wrap">${esc(r.name)}</td><td>${esc(r.type)}</td><td class="mono wrap">${esc(r.value)}</td></tr>`).join('')}</tbody></table></div>${openList.count > openList.records.length ? `<p class="small muted">The first ${openList.records.length} of ${fmt(openList.count)}.</p>` : ''}</td></tr>` : ''}`).join('')}</tbody></table><p class="small muted">If a name is in several places, the single entries above count first, then the lists from top to bottom.</p>` : editing ? '' : '<p class="empty">No lists yet.</p>'}</div>
+      <div class="card"><h2>What the resolver remembers</h2><p class="small muted">Answers it has looked up lately. "Keep" makes one an entry of your own, so it stays the same from then on.</p>
+        <form id="mem" class="row"><input type="search" name="q" class="grow" placeholder="part of a name; empty for the latest" autocapitalize="off"><button>Show</button></form><div id="memory"></div></div>
       <form id="f">
-      <div class="card"><h2>Names</h2>
-        <p class="muted small">For example <code>nas.${esc(d.name)}</code> → <code>192.168.1.20</code>. <code>*.apps.${esc(d.name)}</code> covers everything below it. The other way round (address → name) works by itself. An alias (CNAME) may also lead to a name on the internet.</p>
-        ${recs.length ? `<table class="t"><thead><tr><th>Name</th><th>Type</th><th>Leads to</th><th></th></tr></thead><tbody>${recs.map((r, i) => `<tr data-i="${i}"><td><input type="text" data-k="name" value="${esc(r.name)}" placeholder="nas.${esc(d.name)}" spellcheck="false" aria-label="Name"></td><td><select data-k="type" aria-label="Type">${options([['A', 'IPv4 (A)'], ['AAAA', 'IPv6 (AAAA)'], ['CNAME', 'Alias (CNAME)'], ['TXT', 'Text (TXT)'], ['MX', 'Mail (MX)'], ['SRV', 'Service (SRV)'], ['PTR', 'Address → name (PTR)']], r.type)}</select></td><td><input type="text" data-k="value" value="${esc(r.value)}" placeholder="${esc(HINT[r.type])}" spellcheck="false" aria-label="Leads to"></td><td class="acts"><button type="button" class="small ghost" data-del>Remove</button></td></tr>`).join('')}</tbody></table>` : '<p class="empty">No names yet.</p>'}
-        <button type="button" class="small" id="addr">+ Add a name</button></div>
       <div class="card"><h2>Ask another server for these</h2>
         <p class="muted small">Your router usually knows the names of all devices (<code>fritz.box</code>, <code>lan</code>). Questions for this domain, and for addresses in this network, go to the server you enter.</p>
         ${zones.length ? `<table class="t"><thead><tr><th>Domain</th><th>and network</th><th>Server</th><th></th></tr></thead><tbody>${zones.map((z, i) => `<tr data-z="${i}"><td><input type="text" data-k="domain" value="${esc(z.domain)}" placeholder="fritz.box" spellcheck="false" aria-label="Domain"></td><td><input type="text" data-k="network" value="${esc(z.network)}" placeholder="192.168.178.0/24" spellcheck="false" aria-label="Network"></td><td><input type="text" data-k="server" value="${esc(z.server)}" placeholder="${esc(gw ? gw.ip : '192.168.178.1')}" spellcheck="false" aria-label="Server"></td><td class="acts"><button type="button" class="small ghost" data-del>Remove</button></td></tr>`).join('')}</tbody></table>` : ''}
@@ -83,16 +109,71 @@ VIEWS.names = async () => {
         ${opt('Never pass on names without a dot', '<code>printer</code> says nothing to servers on the internet.', switchHtml('needed', S.domainNeeded, 'Names without a dot'))}
         ${opt('Never pass on private addresses', 'Questions like "who is 192.168.1.20?" stay at home.', switchHtml('bogus', S.bogusPriv, 'Private addresses'))}
         ${opt('Ask the router for device names', 'So the dashboard shows "TV" and not 192.168.1.37.', switchHtml('rnames', S.routerNames, 'Device names'))}
-        <p class="small muted">The panel's address in DNS: <code>resolver.${esc(d.name)}</code> always leads to the Umbrel.</p></div>
-      ${saveBar('Takes effect at once.')}</form>`;
-    for (const [sel, list, key] of [['[data-i]', recs, 'i'], ['[data-z]', zones, 'z']]) $$(sel).forEach((tr) => { const i = Number(tr.dataset[key]); $$('[data-k]', tr).forEach((el) => { el.oninput = () => { list[i][el.dataset.k] = el.value; if (el.dataset.k === 'type') draw(); }; }); $('[data-del]', tr).onclick = () => { list.splice(i, 1); draw(); }; });
-    const last = (sel) => { const x = $$(sel); x[x.length - 1].focus(); };
-    $('#addr').onclick = () => { recs.push({ type: 'A', name: '', value: '' }); draw(); last('[data-i] [data-k=name]'); };
-    $('#addz').onclick = () => { zones.push({ domain: '', network: '', server: '' }); draw(); last('[data-z] [data-k=domain]'); };
+        <p class="small muted"><code>resolver.${esc(d.name)}</code> always leads to the Umbrel.</p></div>
+      ${saveBar('For the two sections above. Entries and lists are saved right away.')}</form>`;
+    wire();
+  };
+  // asks the resolver itself, so what you read here is what a device gets
+  const prove = async (r) => {
+    const name = r.name.replace(/^\*\./, 'test.');
+    const x = await api('POST', 'test', { name, type: r.type }).catch(() => null);
+    const got = x && x.answer ? x.answer.answer.map((a) => a.data) : [];
+    return `<div class="notice ${got.length ? 'ok' : 'err'} small">${got.length ? '✓' : '✗'} Tested: <code>${esc(name)}</code> in ${esc(r.type)} → <code>${esc(got.join(', ') || (x && x.answer ? x.answer.rcode : 'no answer'))}</code></div>`;
+  };
+  const wire = () => {
+    const f = $('#add'); const E = f.elements;
+    E.type.onchange = () => { E.value.placeholder = RHINT[E.type.value]; };
+    E.value.oninput = () => { const v = E.value.value.trim(); if (E.type.value === 'A' && /^[0-9a-f]*:[0-9a-f:]+$/i.test(v)) E.type.value = 'AAAA'; else if (E.type.value === 'AAAA' && /^\d+\.\d+\.\d+/.test(v)) E.type.value = 'A'; };
+    f.onsubmit = (e) => { e.preventDefault(); act($('.primary', f), async () => {
+      const r = await save('POST', 'records', { name: E.name.value, type: E.type.value, value: E.value.value, below: !!(E.below && E.below.checked), old }, old ? 'Changed.' : 'Added.');
+      old = null; done = await prove(r.added[0]); draw(); $('#add').elements.name.focus({ preventScroll: true });
+    }, 'Saving …'); };
+    $('#now').onclick = (e) => act(e.target, async () => {
+      const name = E.name.value.trim(); if (!name) throw new Error('Enter a name first.');
+      const r = await api('POST', 'test', { name, type: E.type.value });
+      const a = r.answer ? r.answer.answer.filter((x) => x.type === E.type.value).map((x) => x.data) : [];
+      if (!a.length) throw new Error(`No ${E.type.value} answer for ${name}.`);
+      E.value.value = /^(A|AAAA)$/.test(E.type.value) ? a.join(', ') : a[0];
+    }, 'Asking …');
+    if ($('#cancel')) $('#cancel').onclick = () => { old = null; draw(); };
+    if ($('#flt')) $('#flt').oninput = (e) => { filter = e.target.value.toLowerCase().trim(); const at = e.target.selectionStart; draw(); const n = $('#flt'); if (n) { n.focus(); n.setSelectionRange(at, at); } };
+    $$('[data-r]').forEach((tr) => {
+      const r = S.records[tr.dataset.r];
+      $('[data-edit]', tr).onclick = () => { old = r; done = ''; draw(); window.scrollTo(0, 0); $('#add').elements.value.focus(); };
+      $('[data-del]', tr).onclick = (e) => act(e.target, () => save('POST', 'records-remove', { items: [r] }, 'Removed.').then(() => { done = ''; draw(); }));
+    });
+    // lists
+    $('#newlist').onclick = () => { editing = { id: null, name: '', text: '' }; draw(); $('#ename').focus(); };
+    $$('[data-l]').forEach((tr) => {
+      const id = tr.dataset.l; const l = S.dnsLists.find((x) => x.id === id);
+      $('.switch input', tr).onchange = (e) => act(e.target, () => save('PUT', `dns-lists/${id}`, { enabled: e.target.checked }, e.target.checked ? 'The list is on.' : 'The list is off.'));
+      $('[data-show]', tr).onclick = (e) => act(e.target, async () => { openList = openList && openList.id === id ? null : await api('GET', `dns-lists/${id}`); draw(); });
+      $('[data-edit]', tr).onclick = (e) => act(e.target, async () => { editing = await api('GET', `dns-lists/${id}`); draw(); $('#etext').focus(); });
+      $('[data-del]', tr).onclick = (e) => { if (confirm(`Delete the list "${l.name}" with its ${plural(l.count, 'entry', 'entries')}?`)) act(e.target, () => save('DELETE', `dns-lists/${id}`, undefined, 'List deleted.').then(() => { openList = null; draw(); })); };
+    });
+    if (editing) {
+      $('#efile').onchange = async (e) => { const file = e.target.files[0]; if (!file) return; const t = await file.text(); const x = $('#etext'); x.value = x.value.trim() ? `${x.value.trimEnd()}\n# from ${file.name}\n${t}` : t; if (!$('#ename').value.trim()) $('#ename').value = file.name.replace(/\.[^.]+$/, ''); toast(`${file.name} is in the list. Save it to use it.`); };
+      $('#ecancel').onclick = () => { editing = null; draw(); };
+      $('#editor').onsubmit = (e) => { e.preventDefault(); act($('#esave'), async () => {
+        const body = { name: $('#ename').value, text: $('#etext').value };
+        const r = editing.id ? await save('PUT', `dns-lists/${editing.id}`, body, 'List saved.') : await save('POST', 'dns-lists', body, 'List created.');
+        const id = editing.id || r.id; const l = S.dnsLists.find((x) => x.id === id);
+        if (l.skipped) { editing = { id, ...body, samples: r.samples }; toast(`${plural(l.skipped, 'line')} could not be used; see below the text.`, true); } else editing = null;
+        openList = await api('GET', `dns-lists/${id}`); draw();
+      }, 'Saving …'); };
+    }
+    // the cache
+    $('#mem').onsubmit = (e) => { e.preventDefault(); act($('button', e.target), async () => {
+      const r = await api('GET', `cache?q=${encodeURIComponent(new FormData(e.target).get('q').trim())}`);
+      $('#memory').innerHTML = r.entries.length ? `<div class="scroll"><table class="t"><thead><tr><th>Name</th><th>Type</th><th>Answer</th><th class="num">Seconds left</th><th></th></tr></thead><tbody>${r.entries.map((x, i) => `<tr><td class="mono wrap">${esc(x.name)}</td><td>${esc(x.type)}</td><td class="mono wrap">${esc(x.answers.filter((a) => a.type === x.type).map((a) => a.data).join(', ') || x.answers.map((a) => a.data).join(', '))}</td><td class="num">${fmt(x.left)}</td><td class="acts">${/^(A|AAAA)$/.test(x.type) && x.answers.some((a) => a.type === x.type) ? `<button type="button" class="small" data-keep="${i}">Keep</button>` : ''}</td></tr>`).join('')}</tbody></table></div>${r.total > r.entries.length ? `<p class="small muted">The first ${r.entries.length} of ${fmt(r.total)}.</p>` : ''}` : '<p class="empty">Nothing remembered.</p>';
+      $$('[data-keep]').forEach((b) => { b.onclick = () => act(b, async () => { const x = r.entries[b.dataset.keep]; const z = await save('POST', 'records', { name: x.name, type: x.type, value: x.answers.filter((a) => a.type === x.type).map((a) => a.data).join(' ') }, `${x.name} stays like this now.`); done = await prove(z.added[0]); draw(); }); });
+    }); };
+    // other servers, rules
+    $$('[data-z]').forEach((tr) => { const i = Number(tr.dataset.z); $$('[data-k]', tr).forEach((el) => { el.oninput = () => { zones[i][el.dataset.k] = el.value; }; }); $('[data-del]', tr).onclick = () => { zones.splice(i, 1); draw(); }; });
+    $('#addz').onclick = () => { zones.push({ domain: '', network: '', server: '' }); draw(); const x = $$('[data-z] [data-k=domain]'); x[x.length - 1].focus(); };
     if ($('#addgw')) $('#addgw').onclick = () => { const p = cidr && cidr.split('/'); const net = p && Number(p[1]) >= 24 ? `${p[0].split('.').slice(0, 3).join('.')}.0/24` : p ? `${p[0].split('.').slice(0, 2).join('.')}.0.0/16` : ''; zones.push({ domain: gw.ip.startsWith('192.168.178.') ? 'fritz.box' : 'lan', network: net, server: gw.ip }); draw(); toast('Check the domain your router uses, then save.'); };
     $('#f').onsubmit = (e) => { e.preventDefault(); act($('#save'), async () => {
-      const filled = (list, keys) => list.filter((x) => keys.some((k) => String(x[k] || '').trim()));
-      await save('PUT', 'settings', { records: filled(recs, ['name', 'value']), forwardZones: filled(zones, ['domain', 'network', 'server']), domain: { name: $('#dname').value, expand: $('#expand').checked, local: $('#dlocal').checked }, domainNeeded: $('#needed').checked, bogusPriv: $('#bogus').checked, routerNames: $('#rnames').checked });
+      await save('PUT', 'settings', { forwardZones: zones.filter((z) => ['domain', 'network', 'server'].some((k) => String(z[k] || '').trim())), domain: { name: $('#dname').value, expand: $('#expand').checked, local: $('#dlocal').checked }, domainNeeded: $('#needed').checked, bogusPriv: $('#bogus').checked, routerNames: $('#rnames').checked });
       route();
     }, 'Saving …'); };
   };

@@ -80,6 +80,22 @@ test('from an empty folder to a blocked ad, and everything around it', { timeout
   assert.equal(await dns('nas'), '192.168.1.20');
   const wrong = await api('PUT', 'settings', { records: [{ type: 'A', name: 'nas', value: 'x' }] });
   assert.deepEqual([wrong.code, /IPv4/.test(wrong.error), await dns('nas')], [400, true, '192.168.1.20'], 'a refused change changes nothing');
+  // your own answers: one entry, a whole list, and taking over what the resolver remembers
+  const wiki = await api('POST', 'records', { name: 'wikipedia.org', type: 'A', value: '185.15.58.224', below: true });
+  assert.deepEqual([wiki.added.map((r) => r.name), await dns('wikipedia.org'), await dns('de.wikipedia.org')], [['wikipedia.org', '*.wikipedia.org'], '185.15.58.224', '185.15.58.224']);
+  assert.match((await api('POST', 'records', { name: 'wikipedia.org', type: 'A', value: 'abc' })).error, /not an IPv4 address/);
+  await api('POST', 'records', { name: 'wikipedia.org', type: 'A', value: '185.15.58.226', old: wiki.added[0] });
+  assert.equal(await dns('wikipedia.org'), '185.15.58.226');
+  await api('POST', 'records-remove', { items: [{ type: 'A', name: 'wikipedia.org', value: '185.15.58.226' }, wiki.added[1]] });
+  assert.equal(await dns('wikipedia.org'), '93.184.216.34');
+  const dl = await api('POST', 'dns-lists', { name: 'My answers', text: '# list\nwikipedia.org A 185.15.58.224\n10.0.0.9 a.new.example\nnonsense line\n' });
+  assert.deepEqual([dl.settings.dnsLists[0].count, dl.settings.dnsLists[0].skipped, dl.samples.length, await dns('wikipedia.org'), await dns('a.new.example')], [2, 1, 1, '185.15.58.224', '10.0.0.9'], 'also wins over a blocklist');
+  await api('PUT', `dns-lists/${dl.id}`, { enabled: false });
+  assert.deepEqual([await dns('wikipedia.org'), await dns('a.new.example')], ['93.184.216.34', '0.0.0.0']);
+  await api('PUT', `dns-lists/${dl.id}`, { enabled: true, text: 'wikipedia.org 185.15.58.227\n' });
+  assert.equal(await dns('wikipedia.org'), '185.15.58.227');
+  const mem = await api('GET', 'cache?q=example.com');
+  assert.deepEqual([mem.entries[0].name, mem.entries[0].type, mem.entries[0].answers], ['example.com', 'A', [{ type: 'A', data: '93.184.216.34' }]]);
   const why = await api('POST', 'test', { name: 'https://sub.mine.example/path' });
   assert.deepEqual([why.name, why.status, why.explain.reasons[0].label], ['sub.mine.example', 'list', 'Mine']);
 
@@ -87,7 +103,8 @@ test('from an empty folder to a blocked ad, and everything around it', { timeout
   const log = await until(async () => { const r = await api('GET', 'queries?status=blocked&domain=mine'); return r.rows.length >= 2 && r; }, 'log');
   assert.deepEqual([log.rows[0].domain, log.rows[0].via, log.rows[0].client, log.rows[0].type], ['sub.mine.example', 'Mine', '127.0.0.1', 'A']);
   const d = await api('GET', 'dashboard');
-  assert.deepEqual([d.summary.total, d.summary.blocked, d.time.length > 0, d.top.by.map((x) => x.key).sort()], [14, 6, true, ['Ads', 'Mine', 'two.example']]);
+  assert.ok(d.summary.total > 14 && d.summary.byStatus.local >= 8 && d.time.length > 0);
+  assert.deepEqual([d.summary.blocked, d.top.by.map((x) => x.key).sort()], [7, ['Ads', 'Mine', 'two.example']]);
   const check = await api('POST', 'device-check');
   assert.equal((await api('GET', `device-check?token=${check.token}`)).ip, undefined);
   await dns(`${check.token}.${check.zone}`);
@@ -129,9 +146,11 @@ test('from an empty folder to a blocked ad, and everything around it', { timeout
   const backup = await api('GET', 'backup');
   const reset = await api('POST', 'reset', {});
   assert.deepEqual([reset.settings.rules.length, reset.settings.blocking.custom[0].enabled, await dns('sub.mine.example')], [0, false, '93.184.216.34']);
+  assert.equal(await dns('wikipedia.org'), '93.184.216.34');
   const { code: _c, headers: _h, ...file } = backup;
   assert.equal((await api('POST', 'restore', file)).code, 200);
   await until(async () => (await dns('sub.mine.example')) === '0.0.0.0', 'restored');
+  assert.equal(await dns('wikipedia.org'), '185.15.58.227', 'DNS lists are in the backup');
   assert.equal((await api('POST', 'restore', { app: 'x' })).code, 400);
 
   // forward mode reaches Unbound's config; the engine restarts and still knows everything

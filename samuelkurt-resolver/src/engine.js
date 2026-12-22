@@ -14,6 +14,7 @@ const { QueryDb } = require('./lib/db');
 const { Notices } = require('./lib/notices');
 const netinfo = require('./lib/netinfo');
 const dhcp = require('./lib/dhcp');
+const { parseRecords } = require('./lib/records');
 const ntp = require('./lib/ntp');
 const ipc = require('./lib/ipc');
 const wire = require('./lib/wire');
@@ -102,7 +103,7 @@ async function load() {
   leases = readLeases();
   // your own lists from versions before 0.3 are still plain text; the panel converts them, but they have to work at once
   const custom = s.blocking.custom.map((l) => (l.format === SCHEMA ? { id: l.id, file: store.file(l.id) } : { id: l.id, entries: parseList(store.readCustom(l.id), l).entries }));
-  await core.configure(s, { leases, lists: [...s.blocking.lists.map((l) => ({ id: l.id, file: store.file(l.id) })), ...custom] });
+  await core.configure(s, { leases, dns: s.dnsLists.filter((l) => l.enabled).map(dnsList), lists: [...s.blocking.lists.map((l) => ({ id: l.id, file: store.file(l.id) })), ...custom] });
   notices.removeCode('RULE');
   for (const p of core.matcher.problems) notices.add('RULE', `${p.list ? `List "${p.list}"` : `Rule ${p.rule}`}: ${p.error}`, p.list || p.rule);
   await network(true);
@@ -110,6 +111,17 @@ async function load() {
   writeDhcp(s);
   applied = { at: Date.now(), ms: Date.now() - t, unbound: state };
   return applied;
+}
+
+// A DNS list as records; read again only when it changed
+const dnsCache = new Map();
+function dnsList(l) {
+  const old = dnsCache.get(l.id);
+  if (old && old.at === l.updatedAt) return { name: l.name, records: old.records };
+  let records = [];
+  try { records = parseRecords(fs.readFileSync(path.join(DATA, 'dns', `${l.id}.txt`), 'utf8')).records; } catch (e) { notices.add('DNS_LIST', `The DNS list "${l.name}" cannot be read: ${e.message}`, l.id); }
+  dnsCache.set(l.id, { at: l.updatedAt, records });
+  return { name: l.name, records };
 }
 
 function readCert() {
@@ -256,6 +268,18 @@ const routes = {
     return { explain, status: r.status, via: r.via || null, ref: r.ref || null, ms: performance.now() - t, answer: wire.describe(r.reply), dnssec: r.dnssec ?? null };
   },
   'POST /explain': async ({ name, type, client }) => core.explain(name, type, client || '127.0.0.1'),
+  // what the resolver remembers right now, newest first
+  'GET /cache': async ({ q = '', limit = '100' }) => {
+    const out = []; const seen = new Set(); let total = 0;
+    for (const [key, e] of [...core.cache.map].reverse()) {
+      const [name, type] = key.split(' ');
+      if (e.info.rcode !== 0 || !e.info.answers || (q && !name.includes(q)) || seen.has(`${name} ${type}`)) continue;
+      seen.add(`${name} ${type}`);
+      total++;
+      if (out.length < Math.min(500, Number(limit) || 100)) out.push({ name, type: wire.typeName(Number(type)), answers: wire.describe(e.raw).answer.filter((a) => a.type !== 'RRSIG').map((a) => ({ type: a.type, data: a.data })), left: Math.max(0, e.ttl - Math.floor((Date.now() - e.at) / 1000)) });
+    }
+    return { total, entries: out };
+  },
   'GET /lookup': async ({ host }) => { const a = wire.inspect(await channel.ask(wire.buildQuery(host, 'A'), 8000)); return { addresses: a.addresses }; },
   'GET /network': async () => { await devices(); return { neighbours: neighbours.map((n) => ({ ...n, name: core.client(n.ip).name, groups: core.client(n.ip).groups })), leases, gateway }; },
   'GET /client': async ({ ip }) => { const c = core.client(ip); return { ip: c.ip, mac: c.mac, name: c.name, groups: c.groups }; },
@@ -271,7 +295,7 @@ const routes = {
 };
 
 async function main() {
-  for (const d of ['run', 'unbound', 'blocklists', 'custom', 'dhcp', 'tls']) fs.mkdirSync(path.join(DATA, d), { recursive: true });
+  for (const d of ['run', 'unbound', 'blocklists', 'custom', 'dns', 'dhcp', 'tls']) fs.mkdirSync(path.join(DATA, d), { recursive: true });
   // left over from versions before 0.3; the old log could hold queries
   for (const d of ['log', 'unbound-good', 'state.json', 'stats.json']) fs.rmSync(path.join(DATA, d), { recursive: true, force: true });
   const api = ipc.serve(SOCKET, routes);

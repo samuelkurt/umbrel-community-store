@@ -9,7 +9,7 @@ const STATUS = [
   { id: 1, key: 'forwarded', label: 'Looked up' },
   { id: 2, key: 'cache', label: 'From the cache' },
   { id: 3, key: 'stale', label: 'From the cache (expired)' },
-  { id: 4, key: 'local', label: 'Local name' },
+  { id: 4, key: 'local', label: 'Local DNS' },
   { id: 5, key: 'list', label: 'Blocked by a list', blocked: true },
   { id: 6, key: 'rule', label: 'Blocked by a rule', blocked: true },
   { id: 7, key: 'regex', label: 'Blocked by a regex', blocked: true },
