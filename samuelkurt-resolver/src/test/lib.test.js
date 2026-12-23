@@ -209,9 +209,10 @@ function autoWorld(t, { config = {}, popular = [], own = [], asked = [], dir = t
   const { AutoDb, AutoReader, AutoJob } = require('../lib/auto');
   const w = { dir, time: 1.8e12, calls: [], loads: [], answers: {}, down: false, own, popular, config: { enabled: true, popular: 0, lists: ['world'], top: 0, minutes: 60, ...config } };
   w.db = new AutoDb(dir); t.after(() => w.db.close());
-  w.job = new AutoJob({ db: w.db, rate: 1e9, now: () => w.time, config: () => w.config, own: () => w.own, asked: async () => asked, countries: (chosen) => chosen.map((c) => (c === 'auto' ? 'world' : c)),
+  w.job = new AutoJob({ db: w.db, highest: 1e9, start: 1e9, now: () => w.time, config: () => w.config, own: () => w.own, asked: async () => asked, countries: (chosen) => chosen.map((c) => (c === 'auto' ? 'world' : c)),
     popular: async function* list(countries, max) { w.loads.push([countries.join(), max]); if (w.down) throw new Error('offline'); const all = countries.map((c) => (Array.isArray(w.popular) ? w.popular : w.popular[c]).slice(0, max)); for (let i = 0; i < max; i++) for (const l of all) if (l[i]) yield [l[i], i]; },
-    resolve: async (names) => { w.time += 10; w.calls.push(names); return names.map((name) => { const x = w.down ? 'failed' : w.answers[name] || '9.9.9.9'; return /\d/.test(x) ? { name, status: 'ok', a: [x, '8.8.8.8'], aaaa: ['2001:db8::1'], cnames: ['x.net', 'y.net'], ttl: 60 } : { name, status: x }; }); } });
+    resolve: async (name) => { w.time += 1; w.calls.push(name); const x = w.down ? 'failed' : w.answers[name] || '9.9.9.9'; return /\d/.test(x) ? { name, status: 'ok', a: [x, '8.8.8.8'], aaaa: ['2001:db8::1'], cnames: ['x.net', 'y.net'], ttl: 60 } : { name, status: x }; } });
+  w.job.pause = async (ms) => { w.time += ms; await new Promise((r) => setImmediate(r)); };
   w.reader = new AutoReader(dir); t.after(() => w.reader.close());
   return w;
 }
@@ -220,21 +221,24 @@ test('automatic list: a round, what fails keeps its answer, what is gone goes', 
   const w = autoWorld(t, { own: ['a.com', 'gone.com', 'bad.com'], asked: ['asked.com', 'a.com'] }); w.config.top = 5;
   w.answers['bad.com'] = 'failed';
   await w.job.start();
-  assert.deepEqual(w.calls, [['a.com', 'gone.com', 'bad.com'], ['asked.com']], 'yours first');
-  assert.deepEqual(w.reader.get('a.com'), { a: ['9.9.9.9', '8.8.8.8'], aaaa: ['2001:db8::1'], cnames: ['x.net', 'y.net'], ttl: 60, at: 1.8e12 + 10 });
+  assert.deepEqual(w.calls, ['a.com', 'gone.com', 'bad.com', 'asked.com'], 'yours first');
+  assert.deepEqual(w.reader.get('a.com'), { a: ['9.9.9.9', '8.8.8.8'], aaaa: ['2001:db8::1'], cnames: ['x.net', 'y.net'], ttl: 60, at: 1.8e12 + 3 });
   assert.equal(w.reader.get('bad.com'), undefined);
   let s = w.job.status();
   assert.deepEqual([s.from, s.failedCount, s.at, s.state.error], [{ own: 2, asked: 1, popular: 0, added: 3 }, 1, 1.8e12, null]);
-  await w.job.tick(); assert.equal(w.calls.length, 2, 'not due yet');
+  await w.job.tick(); assert.equal(w.calls.length, 4, 'not due yet');
   w.time += 3600e3; Object.assign(w.answers, { 'a.com': 'failed', 'gone.com': 'missing', 'bad.com': '7.7.7.7' }); w.own = ['a.com', 'gone.com', 'bad.com', 'new.com']; w.config.top = 0;
   await w.job.tick(); s = w.job.status();
-  assert.deepEqual(w.reader.get('a.com').at, 1.8e12 + 10, 'the last known answer, with its age');
+  assert.deepEqual(w.reader.get('a.com').at, 1.8e12 + 3, 'the last known answer, with its age');
   assert.deepEqual([w.reader.get('gone.com'), w.reader.get('asked.com'), w.db.missing(), s.from.added], [undefined, undefined, ['gone.com'], 2]);
   assert.deepEqual([w.db.search('new').found, w.db.search('7.7.7.7').entries.map((e) => e.name), w.db.search('2001:db8::1').found, w.db.search('').found], [1, ['bad.com'], 3, 3]);
   // what the engine renews by itself counts until the file is newer
   w.reader.set('new.com', { a: ['1.2.3.4'], aaaa: [], cnames: [], ttl: 60, at: w.time + 1 }); assert.deepEqual(w.reader.get('new.com').a, ['1.2.3.4']);
   w.time += 3600e3; await w.job.tick(); assert.deepEqual(w.reader.get('new.com').a, ['9.9.9.9', '8.8.8.8']);
   w.reader.delete('new.com'); assert.equal(w.reader.has('new.com'), true, 'deleted earlier than looked up');
+  // few names and none works: only an outage when others do not work either
+  w.down = true; w.time += 3600e3; await w.job.tick(); assert.match(w.job.status().state.error, /stay in use/); assert.deepEqual(w.reader.get('new.com').a, ['9.9.9.9', '8.8.8.8']);
+  w.down = false; w.own = ['bad.com']; w.answers['bad.com'] = 'failed'; await w.job.start(); s = w.job.status(); assert.deepEqual([s.state.error, s.failedCount, s.stored], [null, 1, 1]);
 });
 
 test('automatic list: any amount of websites, the front in every round, the rest once a month', async (t) => {
@@ -243,15 +247,15 @@ test('automatic list: any amount of websites, the front in every round, the rest
   w.answers['s5005.net'] = 'failed';
   await w.job.start();
   assert.deepEqual(w.loads, [['world', 5123]]);
-  assert.equal(w.calls.flat().length, 5124); assert.equal(new Set(w.calls.flat()).size, 5124);
-  assert.deepEqual(w.calls[0], ['s5100.net', 'mine.org']); assert.equal(w.calls[1][0], 's0.net'); assert.equal(w.calls[85][0], 's5000.net', 'the rest comes last'); assert.equal(Math.round(w.job.speed), 6000, '60 names in 10 ms');
+  assert.equal(w.calls.length, 5124); assert.equal(new Set(w.calls).size, 5124);
+  assert.deepEqual([w.calls.slice(0, 3), w.calls[5002]], [['s5100.net', 'mine.org', 's0.net'], 's5000.net'], 'the rest comes last');
   let s = w.job.status();
   assert.deepEqual([s.progress, s.stored, s.from.own, s.from.popular], [{ front: { done: 5002, total: 5002 }, rest: { done: 122, total: 122 } }, 5123, 2, 5121]);
   w.calls = []; w.time += 3600e3; await w.job.tick();
-  assert.equal(w.calls.flat().length, 5002, 'the next round: only the front');
-  w.calls = []; w.time += 864e5; await w.job.tick(); assert.ok(w.calls.flat().includes('s5005.net') && !w.calls.flat().includes('s5006.net'), 'one that failed: again the next day');
+  assert.equal(w.calls.length, 5002, 'the next round: only the front');
+  w.calls = []; w.time += 864e5; await w.job.tick(); assert.ok(w.calls.includes('s5005.net') && !w.calls.includes('s5006.net'), 'one that failed: again the next day');
   assert.equal(w.loads.length, 1);
-  w.calls = []; w.time += 30 * 864e5; await w.job.tick(); assert.equal(w.calls.flat().length, 5124); assert.equal(w.loads.length, 2, 'a new list every week');
+  w.calls = []; w.time += 30 * 864e5; await w.job.tick(); assert.equal(w.calls.length, 5124); assert.equal(w.loads.length, 2, 'a new list every week');
   w.config.popular = 7; await w.job.start(); s = w.job.status();
   assert.deepEqual([w.loads.length, s.stored, s.progress.rest.total, w.reader.has('s7.net'), w.reader.has('s6.net'), w.reader.has('s5100.net')], [2, 9, 0, false, true, true], 'fewer: nothing to download');
   assert.ok(s.bytes < 200000, `the space is free again: ${s.bytes}`);
@@ -274,6 +278,58 @@ test('automatic list: several lists, each with the same share, every website onc
   // 0.6 knew one country
   w.db.set('popular', { country: 'ch', max: 30, at: w.time }); const n = w.loads.length; await w.job.start(); assert.equal(w.loads.length, n);
   assert.deepEqual([{ country: 'at' }, { lists: ['at', 'auto', 'at', 'xx'] }, { lists: [] }, {}].map((x) => normalise({ ...defaults(), auto: x }).auto.lists), [['at'], ['at', 'auto'], ['auto'], ['auto']]);
+  assert.deepEqual(['auto', 'x', undefined].map((speed) => normalise({ ...defaults(), auto: { speed } }).auto.speed), ['auto', 'gentle', 'gentle']);
+});
+
+// A job against a DNS server with a limit. The clock jumps to the next event, so hours take a moment.
+// server(second, n) -> does it answer the nth name of this second?
+async function limited(t, server, { names = 20000, dead = 0, silent = false, speed = 'auto' } = {}) {
+  const { AutoDb, AutoJob } = require('../lib/auto'); const db = new AutoDb(tmp(t)); t.after(() => db.close());
+  const start = 1.8e12; let time = start; const events = []; let second = 0; let used = 0; const by = [];
+  const after = (ms) => new Promise((r) => { const at = time + Math.max(0, ms); let i = events.length; while (i && events[i - 1].at <= at) i--; events.splice(i, 0, { at, r }); });
+  const job = new AutoJob({ db, now: () => time, config: () => ({ enabled: true, popular: 1e6, lists: ['x'], top: 0, minutes: 1e7, speed }), own: () => [], asked: async () => [], countries: (c) => c,
+    popular: async function* list() { for (let i = 0; i < names; i++) yield [`s${i}.net`, i]; },
+    resolve: async (name) => {
+      const s = Math.floor((time - start) / 1000); if (s !== second) { second = s; used = 0; }
+      const m = (by[Math.floor(s / 60)] ||= { n: 0, refused: 0 }); m.n++;
+      const ok = server(s, ++used); if (!ok) m.refused++;
+      const gone = Number(name.slice(1, -4)) * 7919 % 100 < dead;
+      await after(!ok ? (silent ? 9000 : 30) : gone ? 5000 : 80);
+      return ok && !gone ? { name, status: 'ok', a: ['1.1.1.1'], aaaa: [], cnames: [], ttl: 60 } : { name, status: 'failed' };
+    } });
+  job.pause = after;
+  let over = false; const end = job.start().finally(() => { over = true; });
+  while (!over) { await new Promise((r) => setImmediate(r)); const e = events.pop(); if (e) { time = Math.max(time, e.at); e.r(); } }
+  await end;
+  return { job, db, seconds: (time - start) / 1000, speed: (minute) => by[minute].n / 60, refused: (minute) => by[minute].refused / by[minute].n };
+}
+
+test('automatic speed: as fast as possible, minus 10%', async (t) => {
+  const calm = (w, from = 0) => Array.from({ length: Math.floor(w.seconds / 60) }, (_, m) => m).filter((m) => m >= from && w.refused(m) === 0).map(w.speed);
+  let w = await limited(t, () => true, { names: 50000 });
+  assert.ok(w.speed(1) < 30 && Math.abs(w.speed(10) - 100) < 2 && w.job.pace.limit === null, `no limit: slowly up to 100 (${w.speed(1)}, ${w.speed(10)})`);
+  for (const silent of [false, true]) {
+    w = await limited(t, (s, n) => n <= 40, { silent, dead: 10 });
+    const x = calm(w, 4); assert.ok(x.length >= 4 && x.every((v) => v > 30 && v < 40) && Math.abs(x.at(-1) - 36) < 3, `40 a second, silent ${silent}: ${x}`);
+    assert.ok(Math.abs(w.db.counts().failed / 20000 - 0.1) < 0.02, `what was only too fast got a second try: ${w.db.counts().failed}`);
+  }
+  w = await limited(t, (s, n) => n <= 4, { names: 4000 });
+  assert.ok(w.speed(12) > 2.5 && w.speed(12) <= 4.2 && w.job.state.error === null, `4 a second is no outage: ${w.speed(12)}`);
+  w = await limited(t, (s, n) => n <= (s < 480 ? 15 : 1e9), { names: 50000 });
+  assert.ok(w.speed(6) > 10 && w.speed(6) < 15 && w.speed(18) > 40, `it notices when more is possible: ${w.speed(6)}, ${w.speed(18)}`);
+  w = await limited(t, (s, n) => n <= (s < 420 ? 60 : 15), { names: 30000 });
+  assert.ok(w.speed(6) > 40 && w.speed(9) > 8 && w.speed(9) < 15 && w.job.state.error === null, `and when less is: ${w.speed(6)}, ${w.speed(9)}`);
+  // a router that remembers 13 connections a name for a minute, and has room for 40 names a second
+  const table = new Array(1e5).fill(0); let full = 0; let gone = 0;
+  w = await limited(t, (s) => { while (gone <= s - 60) full -= table[gone++]; if (full + 13 > 40 * 60 * 13) return false; full += 13; table[s] += 13; return true; }, { names: 40000, silent: true });
+  const lost = Array.from({ length: Math.floor(w.seconds / 60) }, (_, m) => w.refused(m)); assert.ok(Math.max(...lost) < 0.2 && lost.filter((x) => x > 0).length <= 4 && w.job.state.error === null, `router: ${lost.map((x) => x.toFixed(2))}`);
+  w = await limited(t, () => true, { dead: 30, names: 40000 });
+  assert.ok(w.speed(13) > 90, `a third never works, slower does not help: ${w.speed(13)}`);
+  w = await limited(t, () => true, { speed: 'gentle', names: 8000 });
+  assert.ok(Math.abs(w.speed(2) - 20) < 1.5 && Math.abs(w.speed(7) - 10) < 1, `gentle: ${w.speed(2)}, ${w.speed(7)}`);
+  w = await limited(t, (s) => s < 60, { silent: true });
+  assert.ok(/stay in use/.test(w.job.state.error) && w.seconds < 160 && w.speed(1) * 60 < 200 && w.db.counts().failed === 0, `no internet: ${w.speed(1) * 60} more names, stops after ${w.seconds - 60} s`);
+  const { Pace } = require('../lib/pace'); const p = new Pace(null, 20); p.limit = 20; assert.equal(new Pace(JSON.parse(JSON.stringify(p.state()))).limit, 20, 'kept over a restart');
 });
 
 test('automatic list: new names during a round, no internet, switched off, older version, damaged file', async (t) => {
@@ -284,14 +340,15 @@ test('automatic list: new names during a round, no internet, switched off, older
   assert.deepEqual([w.reader.get('s1.net'), fs.existsSync(path.join(dir, 'dns', 'auto.json'))], [{ a: ['5.5.5.5'], aaaa: ['::5'], cnames: ['c.net'], ttl: 60, at: 50 }, false], 'from 0.5.1');
   w.down = true; w.popular = w.popular.slice(); const { popular } = w.job; w.job.popular = async function* list(...a) { const d = w.down; w.down = false; yield* popular(...a); w.down = d; };
   await w.job.start();
-  assert.equal(w.calls.length, 1, 'no internet: not 600 times in vain');
+  const tries = w.calls.length; assert.ok(tries <= 203, `no internet: not 600 times in vain (${tries})`);
   assert.match(w.job.status().state.error, /stay in use/); assert.deepEqual(w.reader.get('s1.net').a, ['5.5.5.5']); assert.equal(w.reader.get('dropped.net'), undefined);
-  await w.job.tick(); assert.equal(w.calls.length, 1, 'again only after 5 minutes');
+  await w.job.tick(); assert.equal(w.calls.length, tries, 'again only after 5 minutes');
   w.down = false; w.time += 6 * 60000; w.calls = [];
   const { resolve } = w.job; let n = 0;
-  w.job.resolve = (names) => { if (++n === 3) { w.own = ['typed.org']; w.job.start(); } if (n === 6) w.config.enabled = false; return resolve(names); };
+  w.job.pace.speed = 50; w.job.highest = 50; // ten ahead, then five at a time
+  w.job.resolve = (name) => { if (++n === 3) { w.own = ['typed.org']; w.job.start(); } if (n === 18) w.config.enabled = false; return resolve(name); };
   await w.job.tick();
-  assert.deepEqual([w.calls[3], w.calls.length, w.job.state.running], [['typed.org'], 6, false], 'typed while it runs: next in line; switched off: stops');
+  assert.deepEqual([w.calls[10], w.calls.length, w.job.state.running], ['typed.org', 21, false], 'typed while it runs: next in line; switched off: stops');
   w.db.close(); w.reader.close(); fs.writeFileSync(path.join(dir, 'dns', 'auto.db'), 'this is not a database, but it is long enough to look at'.repeat(50)); for (const x of ['-wal', '-shm']) fs.rmSync(path.join(dir, 'dns', `auto.db${x}`), { force: true });
   assert.equal(w.reader.get('s1.net'), undefined, 'the engine goes on without it');
   w.db = new AutoDb(dir); assert.equal(w.db.counts().total, 0, 'starts over');

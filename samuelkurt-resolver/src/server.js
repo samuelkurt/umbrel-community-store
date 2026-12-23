@@ -112,7 +112,8 @@ const autoJob = new auto.AutoJob({
   asked: askedNames,
   countries: (chosen) => chosen.map((c) => (c === 'auto' ? homeCountry() : c)),
   popular: (countries, max) => popular.names({ countries, max, open: fetchImpl }),
-  resolve: async (names) => (await engine('POST', '/resolve', { names }, 120000)).results,
+  resolve: (name) => engine('POST', '/resolve', { name }, 20000),
+  highest: Number(process.env.AUTO_SPEED) || undefined, start: Number(process.env.AUTO_SPEED) || undefined, // for the tests
 });
 
 // --- query log ------------------------------------------------------------------------------------------------------------------
@@ -284,7 +285,7 @@ const routes = {
   },
   'PUT auto': async ({ body }) => {
     if (typeof body.text === 'string') store.writeDns('auto', body.text);
-    const r = await change((s) => { s.auto = { ...s.auto, ...Object.fromEntries(['enabled', 'popular', 'lists', 'top', 'minutes'].filter((k) => k in body).map((k) => [k, body[k]])) }; });
+    const r = await change((s) => { s.auto = { ...s.auto, ...Object.fromEntries(['enabled', 'popular', 'lists', 'top', 'minutes', 'speed'].filter((k) => k in body).map((k) => [k, body[k]])) }; });
     autoJob.start();
     return { ...r, ...(typeof body.text === 'string' ? { names: auto.namesFrom(body.text) } : {}) };
   },

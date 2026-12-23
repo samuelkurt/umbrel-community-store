@@ -30,7 +30,7 @@ function defaults() {
     routerNames: true, // ask the router what a device is called
     records: [],
     dnsLists: [],
-    auto: { enabled: false, popular: 1000, lists: ['auto'], top: 500, minutes: 60 }, // the automatic list; your names for it are in data/dns/auto.txt
+    auto: { enabled: false, popular: 1000, lists: ['auto'], top: 500, minutes: 60, speed: 'gentle' }, // the automatic list; your names for it are in data/dns/auto.txt
     forwardZones: [],
     special: { mozilla: true, relay: true, ddr: true },
     rateLimit: { count: 1000, seconds: 60 },
@@ -146,7 +146,7 @@ function normalise(input, { strict = false } = {}) {
   const AU = obj(s.auto);
   // whose popular websites: up to 10 lists, at least one; one "country" before 0.7
   const listsOf = (x) => { const l = [...new Set(Array.isArray(x.lists) ? x.lists : [x.country])].filter((c) => ['auto', 'world', ...COUNTRIES].includes(c)).slice(0, 10); return l.length ? l : ['auto']; };
-  out.auto = { enabled: bool(AU.enabled, false), popular: int(AU.popular, 0, 1000000, d.auto.popular), lists: listsOf(AU), top: int(AU.top, 0, 10000, d.auto.top), minutes: oneOf(Number(AU.minutes), [15, 60, 360, 1440], d.auto.minutes) };
+  out.auto = { enabled: bool(AU.enabled, false), popular: int(AU.popular, 0, 1000000, d.auto.popular), lists: listsOf(AU), top: int(AU.top, 0, 10000, d.auto.top), minutes: oneOf(Number(AU.minutes), [15, 60, 360, 1440], d.auto.minutes), speed: oneOf(AU.speed, ['auto', 'gentle'], d.auto.speed) };
   out.forwardZones = each(s.forwardZones, (z) => {
     const domain = z.domain ? normDomain(String(z.domain), { allowSingleLabel: true }) : null;
     const cidr = z.network ? normCidr(String(z.network)) : null;

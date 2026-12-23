@@ -32,11 +32,19 @@ it does exactly that, without asking anybody.
   [countries](https://github.com/InternetHealthReport/crux-top-lists-country)). If a name cannot be looked up, its last known answer stays; if nobody
   refreshes the list any more, a real lookup goes first and the list only helps out when that fails.
   Your own names, what your devices ask and the top 5,000 websites (shared equally between the lists) are looked up in
-  every round. Beyond that, websites follow in the background, at most 10 a second, and then once every 30 days. All
-  websites of one large country (nearly a million) take about 130 MB, at least 28 hours and roughly 6 GB of data for the
-  first pass. Germany, Austria, Switzerland and worldwide together are 1.87 million websites, because many are on several
-  lists: about 215 MB, at least 52 hours and roughly 11 GB. An answer older than two rounds only helps out when a real lookup
-  fails; as soon as someone uses such a name, it is kept current.
+  every round. Beyond that, websites follow in the background, and then once every 30 days. All websites of one large
+  country (nearly a million) take about 130 MB and roughly 6 GB of data for the first pass. Germany, Austria, Switzerland
+  and worldwide together are 1.87 million websites, because many are on several lists: about 215 MB and roughly 11 GB. At
+  100 names a second that takes 5 hours, at 10 a second 52 hours.
+  An answer older than two rounds only helps out when a real lookup fails; as soon as someone uses such a name, it is
+  kept current.
+- **Speed of the automatic list:** "as fast as possible" speeds up until clearly more lookups fail than usual or answers get
+  slow, because a DNS server, the provider or the router limits them or the line is full. It then stays 10% below the
+  highest speed that worked, between 1 and 100 names a second, and looks again after 10 minutes, later up to 6 hours,
+  whether more is possible. Every name takes about a dozen small connections, and routers remember each for a while, so
+  above 20 names a second it goes up only 10% every 20 seconds, and it stops at once when no answers arrive. Names that
+  failed only because of the speed get a second try. "Gentle" is the default: at most 10 a second (20 for the names of a
+  round); it slows down in the same way.
 - **What the resolver remembers:** the answers in the cache; "Keep" makes one an entry of your own.
 
 Order: single entries, then the lists from top to bottom, then blocking, then the automatic list, then a lookup. Your own
@@ -133,7 +141,7 @@ Needs Node 26 (the version in the containers). `engine.js` and `server.js` run o
 ## Verified and not verified
 
 Verified on a Mac with Node 26 and the real Unbound 1.26.3, from the packed archive:
-- 42 automated tests, among them panel and engine as two processes with real sockets.
+- 43 automated tests, among them panel and engine as two processes with real sockets.
 - Recursion, DNSSEC (signed, forged), forwarding to all 16 suggested servers over plain DNS, TLS and HTTPS, a dead server
   first in the list, Unbound killed and started again.
 - Groups, regex, services, safe search, CNAME inspection, schedules, encrypted DNS for devices, time server.

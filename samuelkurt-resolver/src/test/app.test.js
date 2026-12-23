@@ -33,7 +33,7 @@ test('from an empty folder to a blocked ad, and everything around it', { timeout
   let etags = 0; let listText = '# list\n0.0.0.0 ads.example\n||tracker.example^\n';
   const web = http.createServer((req, res) => { if (req.url === '/html') { res.end('<html>login</html>'); return; } if (req.headers['if-none-match'] === '"1"') { etags++; res.writeHead(304); res.end(); return; } res.setHeader('etag', '"1"'); res.end(listText); }).listen(webPort, '127.0.0.1');
   t.after(() => { unbound.stop(); ctl.close(); web.close(); });
-  const env = { ...process.env, DATA_DIR: data, DNS_PORT: dnsPort, UNBOUND_PORT: unboundPort, FORWARD_PORT: forwardPort, HOST: '127.0.0.1', PORT: panelPort };
+  const env = { ...process.env, DATA_DIR: data, DNS_PORT: dnsPort, UNBOUND_PORT: unboundPort, FORWARD_PORT: forwardPort, HOST: '127.0.0.1', PORT: panelPort, AUTO_SPEED: 2000 };
   let out = '';
   const run = (f) => { const k = spawn(process.execPath, [path.join(src, f)], { env }); k.stdout.on('data', (d) => { out += d; }); k.stderr.on('data', (d) => { out += d; }); kids.push(k); return k; };
   const api = async (method, p, body, headers = { 'x-resolver': '1' }) => { const r = await fetch(`http://127.0.0.1:${panelPort}/${p.startsWith('/') ? p.slice(1) : `api/${p}`}`, { method, headers: { 'content-type': 'application/json', ...headers }, body: body === undefined ? undefined : JSON.stringify(body) }); const text = await r.text(); let json; try { json = JSON.parse(text); } catch { json = { text }; } return { ...json, code: r.status, headers: r.headers }; };
@@ -104,12 +104,12 @@ test('from an empty folder to a blocked ad, and everything around it', { timeout
   await until(async () => (await api('GET', 'queries?domain=often')).rows.length === 4, 'log');
   // popular websites as if downloaded an hour ago
   const seed = new AutoDb(data); await seed.setPopular(['never-asked.example', 'site.example', 'missing-too.example', ...Array.from({ length: 5120 }, (_, i) => `web${i}.example`)].map((n, i) => [n, i])); seed.set('popular', { lists: 'world', max: 1000000, at: Date.now() - 3600e3 }); seed.close();
-  const au = await api('PUT', 'auto', { enabled: true, popular: 5123, top: 77, minutes: 60, text: 'https://site.example/page?x=1\nmissing.example\nmine.example' });
+  const au = await api('PUT', 'auto', { enabled: true, popular: 5123, top: 77, minutes: 60, speed: 'auto', text: 'https://site.example/page?x=1\nmissing.example\nmine.example' });
   assert.deepEqual([au.code, au.names.names.length, au.settings.auto.popular, au.settings.auto.top], [200, 6, 5123, 77], 'any amount');
-  const list = await until(async () => { const r = await api('GET', 'auto'); return r.at && r.progress.rest.done >= 60 && r; }, 'first round', 20000);
+  const list = await until(async () => { const r = await api('GET', 'auto'); return r.at && r.progress.rest.done === 123 && !r.state.running && r; }, 'first round', 20000);
   const has = async (n) => (await api('GET', `auto?q=${n}`)).entries.some((x) => x.name === n);
-  assert.deepEqual([await has('www.site.example'), await has('often.example'), await has('never-asked.example'), await has('web4996.example'), await has('web5100.example'), await has('rarely.example')], [true, true, true, true, false, false]);
-  assert.deepEqual([list.missing.sort(), list.progress.front.done, list.progress.rest.total, list.state.phase, list.state.note], [['missing-too.example', 'missing.example', 'www.missing.example'], list.progress.front.total, 123, 'rest', null], 'the rest goes on in the background');
+  assert.deepEqual([await has('www.site.example'), await has('often.example'), await has('never-asked.example'), await has('web4996.example'), await has('web5100.example'), await has('rarely.example')], [true, true, true, true, true, false]);
+  assert.deepEqual([list.missing.sort(), list.progress.front.done, list.progress.rest.total, list.state.phase, list.state.note], [['missing-too.example', 'missing.example', 'www.missing.example'], list.progress.front.total, 123, null, null], 'the rest goes on in the background');
   // more names at any time: they are in the next round without waiting
   await api('PUT', 'auto', { popular: 100, text: 'https://site.example/\nmine.example\nfirst.example' }); await api('PUT', 'auto', { text: 'https://site.example/\nmine.example\nfirst.example\nsecond.example' });
   const more = await until(async () => { const r = await api('GET', 'auto?q=second'); return !r.state.running && r.found && r; }, 'round with more names');

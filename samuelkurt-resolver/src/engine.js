@@ -298,12 +298,7 @@ const routes = {
     }
     return { total, entries: out };
   },
-  'POST /resolve': async ({ names = [] }) => {
-    const todo = names.slice(0, 200); const out = []; let bad = 0;
-    // 12 at a time: devices come first. After 12 failures in a row nothing works right now; no need to wait for the rest.
-    await Promise.all(Array.from({ length: 12 }, async () => { while (todo.length) { const name = todo.shift(); const r = bad < 12 ? await resolveName(name) : { name, status: 'failed' }; bad = r.status === 'failed' ? bad + 1 : 0; out.push(r); } }));
-    return { results: out };
-  },
+  'POST /resolve': async ({ name }) => resolveName(name),
   'GET /lookup': async ({ host }) => { const a = wire.inspect(await channel.ask(wire.buildQuery(host, 'A'), 8000)); return { addresses: a.addresses }; },
   'GET /network': async () => { await devices(); return { neighbours: neighbours.map((n) => ({ ...n, name: core.client(n.ip).name, groups: core.client(n.ip).groups })), leases, gateway }; },
   'GET /client': async ({ ip }) => { const c = core.client(ip); return { ip: c.ip, mac: c.mac, name: c.name, groups: c.groups }; },
