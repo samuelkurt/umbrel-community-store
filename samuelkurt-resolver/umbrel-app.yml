@@ -4,7 +4,7 @@ name: Home Resolver
 tagline: DNS for your whole home, blocks ads and trackers
 icon: https://raw.githubusercontent.com/samuelkurt/umbrel-community-store/main/samuelkurt-resolver/icon.svg
 category: networking
-version: "0.6.0"
+version: "0.7.0"
 port: 3990
 description: >-
   Your own DNS server on your Umbrel, for every device at home. It looks names
@@ -35,6 +35,11 @@ repo: https://github.com/samuelkurt/umbrel-community-store
 support: https://github.com/samuelkurt/umbrel-community-store/issues
 gallery: []
 releaseNotes: >-
+  0.7.0: The automatic list combines the popular websites of up to 10 countries, for example Germany, Austria, Switzerland
+  and worldwide. The amount you choose counts for each list; a website on several lists is stored once. The panel stays
+  quick even with millions of names.
+
+
   0.6.0: The automatic list takes any amount of popular websites, up to the whole list of nearly a million (about 130 MB).
   The top 5,000 and your own names are looked up in every round, the others quietly in the background. You see beforehand
   what an amount costs in space, time and data. Fewer websites free the space again.

@@ -301,4 +301,8 @@ td.wide { min-width: 210px; }
 @media (max-width: 760px) { td.wide { min-width: 120px; } }
 .ctl .num { width: 130px; margin-top: 6px; }
 .num[hidden] { display: none; }
+#alands select { margin-top: 6px; }
+#alands .chips { justify-content: flex-end; }
+@media (max-width: 760px) { #alands .chips { justify-content: flex-start; } }
+.chipx { padding: 0 3px; min-height: 0; border: 0; background: none; color: inherit; font-size: 15px; line-height: 1; }
 .notice progress { display: block; width: 100%; margin-top: 8px; accent-color: var(--accent); }

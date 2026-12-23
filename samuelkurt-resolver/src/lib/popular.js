@@ -52,30 +52,46 @@ class NameSet {
   has(s) { return this.slots[this.place(NameSet.hash(s))] !== 0; }
 }
 
-// open(url, { headers }) -> { ok, status, headers, body }, like lib/fetcher. Yields up to `max` names, most visited first.
-async function* names({ country, open, max = MAX, now = new Date() }) {
-  const get = async (url) => { const r = await open(url, { headers: { 'accept-encoding': 'gzip' } }); if (!r.ok) { r.body.resume(); throw Object.assign(new Error(`the server answers with error ${r.status}`), { status: r.status }); } return r; };
-  const bad = new NameSet();
-  await Promise.all(FILTER.map(async (url) => { try { for await (const l of lines(await get(url))) if (l && l[0] !== '#') bad.add(l.trim()); } catch { /* without this list the words above still count */ } }));
-  let res;
-  if (country === 'world') res = await get(WORLD);
-  for (let back = 0; !res; back++) { // one file per month, and this month's may not be out yet
-    const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1));
-    try { res = await get(`${BY_COUNTRY}/data/country/${country}/${d.toISOString().slice(0, 7).replace('-', '')}.csv.gz`); } catch (e) { if (e.status !== 404 || back === 5) throw e; }
-  }
-  // "https://www.example.org,1000" per line, sorted by rank
-  const seen = new NameSet();
+// One list: "https://www.example.org,1000" per line, sorted by rank. Yields names without those in `bad`.
+async function* read(res, bad, exact) {
+  const seen = exact ? new NameSet() : null; // http and https of the same site; in a whole list the database sorts that out
   for await (const line of lines(res, true)) {
     const m = /^https?:\/\/([^,/:]+)[^,]*,\d+\s*$/.exec(line);
     const n = m && normDomain(m[1]);
-    if (!n || WORDS.test(n) || seen.has(n)) continue;
+    if (!n || WORDS.test(n) || (seen && seen.has(n))) continue;
     let ok = true;
     for (let d = n; ok && d.includes('.'); d = d.slice(d.indexOf('.') + 1)) ok = !bad.has(d);
     if (!ok) continue;
-    seen.add(n);
+    if (seen) seen.add(n);
     yield n;
-    if (seen.size >= max) return;
   }
+}
+
+// open(url, { headers }) -> { ok, status, headers, body }, like lib/fetcher. countries: "de", "world", ... Yields
+// [name, place] for up to `max` names of each list: first all first places, then all second places, and so on. A name on
+// several lists comes several times. All lists or none: when one cannot be downloaded, this throws.
+async function* names({ countries, open, max = MAX, now = new Date() }) {
+  const get = async (url) => { const r = await open(url, { headers: { 'accept-encoding': 'gzip' } }); if (!r.ok) { r.body.resume(); throw Object.assign(new Error(`the server answers with error ${r.status}`), { status: r.status }); } return r; };
+  const bad = new NameSet();
+  await Promise.all(FILTER.map(async (url) => { try { for await (const l of lines(await get(url))) if (l && l[0] !== '#') bad.add(l.trim()); } catch { /* without this list the words above still count */ } }));
+  const download = async (country) => {
+    if (country === 'world') return get(WORLD);
+    for (let back = 0; ; back++) { // one file per month, and this month's may not be out yet
+      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - back, 1));
+      try { return await get(`${BY_COUNTRY}/data/country/${country}/${d.toISOString().slice(0, 7).replace('-', '')}.csv.gz`); } catch (e) { if (e.status !== 404 || back === 5) throw e; }
+    }
+  };
+  const got = await Promise.allSettled(countries.map(download));
+  try {
+    got.forEach((r, i) => { if (r.reason) throw new Error(countries.length > 1 ? `${countries[i]}: ${r.reason.message}` : r.reason.message); });
+    const readers = got.map((r) => read(r.value, bad, max <= 100000));
+    for (let place = 0; place < max && readers.length; place++) {
+      for (let i = 0; i < readers.length; i++) {
+        const r = await readers[i].next();
+        if (r.done) readers.splice(i--, 1); else yield [r.value, place];
+      }
+    }
+  } finally { for (const r of got) if (r.value) r.value.body.destroy(); } // enough read: the rest is not downloaded
 }
 
 module.exports = { names, countryOf, COUNTRIES, MAX, NameSet };

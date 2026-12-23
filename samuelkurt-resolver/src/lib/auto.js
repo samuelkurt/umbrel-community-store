@@ -43,7 +43,7 @@ const pack = (ips) => (ips && ips.length ? Buffer.concat(ips.map(ipBytes)) : nul
 const unpack = (blob, size) => { const out = []; if (blob) { const b = Buffer.from(blob.buffer, blob.byteOffset, blob.byteLength); for (let i = 0; i < b.length; i += size) out.push(size === 4 ? b.subarray(i, i + 4).join('.') : ipv6Text(b, i)); } return out; };
 const entry = (r) => ({ a: unpack(r.a, 4), aaaa: unpack(r.aaaa, 16), cnames: r.cnames ? r.cnames.split(' ') : [], ttl: r.ttl, at: r.at });
 
-// own, asked: place among the names you entered or your devices ask for; pop: place among the popular websites. A name
+// own, asked: place among the names you entered or your devices ask for; pop: place on a list of popular websites. A name
 // can be all three, and goes when it is none. tried: last lookup; at: last answer, which stays when a lookup fails.
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS names(name TEXT PRIMARY KEY, own INTEGER, asked INTEGER, pop INTEGER, gen INTEGER, front INTEGER NOT NULL DEFAULT 0, tried INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL DEFAULT 0, ttl INTEGER, a BLOB, aaaa BLOB, cnames TEXT) WITHOUT ROWID;
@@ -67,7 +67,8 @@ class AutoDb {
     this.takeOver(dataDir);
   }
   open() {
-    this.db = new DatabaseSync(this.file); this.st = new Map(); this.counted = null;
+    this.db = new DatabaseSync(this.file); this.st = new Map(); this.kept = new Map();
+    this.maybe = new Set(); this.all = false; // names that may have become superfluous; all: look through everything
     this.db.exec('PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=8000000; PRAGMA busy_timeout=3000;');
     this.db.exec(SCHEMA);
   }
@@ -84,6 +85,7 @@ class AutoDb {
     try {
       const names = Object.entries(JSON.parse(fs.readFileSync(old, 'utf8')).names);
       this.tx(() => { for (const [n, e] of names) this.q('INSERT OR IGNORE INTO names(name,front,state,at,ttl,a,aaaa,cnames) VALUES(?,1,1,?,?,?,?,?)').run(n, e.at, e.ttl || 300, pack(e.a), pack(e.aaaa), (e.cnames || []).join(' ') || null); });
+      this.all = true;
     } catch { /* unreadable: looked up again */ }
     for (const f of ['auto.json', 'popular.json']) fs.rmSync(path.join(dataDir, 'dns', f), { force: true });
   }
@@ -92,35 +94,61 @@ class AutoDb {
   setNames(kind, names) {
     const other = kind === 'own' ? 'asked' : 'own';
     this.tx(() => {
-      this.db.exec(`UPDATE names SET ${kind}=NULL, front=(${other} IS NOT NULL OR ifnull(pop<${FRONT},0)) WHERE ${kind} IS NOT NULL`);
+      for (const r of this.q(`SELECT name FROM names WHERE ${kind} IS NOT NULL`).all()) this.maybe.add(r.name);
+      this.q(`UPDATE names SET ${kind}=NULL, front=(${other} IS NOT NULL OR ifnull(pop<?,0)) WHERE ${kind} IS NOT NULL`).run(this.top());
       names.forEach((n, i) => this.q(`INSERT INTO names(name,${kind},front) VALUES(?,?,1) ON CONFLICT(name) DO UPDATE SET ${kind}=excluded.${kind}, front=1`).run(n, i));
     });
-    this.counted = null;
   }
-  // Popular websites, best first, from an (async) iterable. Only when all of them have arrived do the old ones go.
-  async setPopular(names) {
+  top() { return this.get('top') || FRONT; } // so many of each list of popular websites are looked up in every round
+
+  // fn(from, to) for 5,000 names at a time, in alphabetical order: millions of them must not stop the panel
+  async slices(fn) {
+    for (let from = ''; from !== '\uffff';) {
+      const r = this.q('SELECT name FROM names WHERE name>? ORDER BY name LIMIT 1 OFFSET 4999').get(from);
+      const to = r ? r.name : '\uffff';
+      this.tx(() => fn(from, to));
+      from = to;
+      await breathe();
+    }
+  }
+  // Popular websites from an (async) iterable of [name, place], best places first; `lists` is how many lists they come
+  // from. Only when all of them have arrived do the old ones go. A name that comes again keeps its first, best place.
+  async setPopular(entries, lists = 1) {
     const gen = (this.get('gen') || 0) + 1; this.set('gen', gen);
+    const top = Math.floor(FRONT / lists);
     let part = []; let n = 0;
     const flush = async () => {
-      this.tx(() => { for (const name of part) { this.q('INSERT INTO names(name,pop,gen,front) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET pop=excluded.pop, gen=excluded.gen, front=max(excluded.front, own IS NOT NULL, asked IS NOT NULL) WHERE gen IS NOT excluded.gen').run(name, n, gen, n < FRONT ? 1 : 0); n++; } });
+      this.tx(() => { for (const [name, place] of part) n += Number(this.q('INSERT INTO names(name,pop,gen,front) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET pop=excluded.pop, gen=excluded.gen, front=max(excluded.front, own IS NOT NULL, asked IS NOT NULL) WHERE gen IS NOT excluded.gen').run(name, place, gen, place < top ? 1 : 0).changes); });
       part = []; await breathe();
     };
-    for await (const name of names) { part.push(name); if (part.length >= 2000) await flush(); }
+    for await (const e of entries) { part.push(e); if (part.length >= 1000) await flush(); }
     await flush();
-    if (n) await this.dropPopular('gen IS NOT ?', gen);
+    if (n) { this.set('top', top); await this.dropPopular('gen IS NOT ?', gen); }
     return n;
   }
   limitPopular(max) { return this.dropPopular('pop>=?', max); }
   async dropPopular(where, value) {
-    this.q(`UPDATE names SET pop=NULL, gen=NULL, front=(own IS NOT NULL OR asked IS NOT NULL) WHERE pop IS NOT NULL AND ${where}`).run(value);
-    this.counted = null;
-    await breathe();
+    await this.slices((from, to) => this.q(`UPDATE names SET pop=NULL, gen=NULL, front=(own IS NOT NULL OR asked IS NOT NULL) WHERE name>? AND name<=? AND pop IS NOT NULL AND ${where}`).run(from, to, value));
+    this.all = true;
   }
+  // Names that nobody wants any more go, and the disk space with them
   async sweep() {
-    while (this.q('DELETE FROM names WHERE name IN (SELECT name FROM names WHERE own IS NULL AND asked IS NULL AND pop IS NULL LIMIT 5000)').run().changes) await breathe();
-    this.db.exec('PRAGMA incremental_vacuum');
+    const none = 'own IS NULL AND asked IS NULL AND pop IS NULL';
+    if (this.all) await this.slices((from, to) => this.q(`DELETE FROM names WHERE name>? AND name<=? AND ${none}`).run(from, to));
+    else this.tx(() => { for (const n of this.maybe) this.q(`DELETE FROM names WHERE name=? AND ${none}`).run(n); });
+    this.maybe.clear();
+    if (!this.all) return;
+    this.all = false;
+    while (this.q('PRAGMA freelist_count').get().freelist_count) { this.db.exec('PRAGMA incremental_vacuum(2000)'); await breathe(); }
     this.q('PRAGMA wal_checkpoint(TRUNCATE)').get(); // or the journal keeps its size, as large as the list itself
-    this.counted = null;
+  }
+  // Counting millions of names takes a moment. What took long is used again for a while, 50 times as long as it took.
+  slow(key, fn) {
+    const k = this.kept.get(key);
+    if (k && performance.now() < k.until) return k.value;
+    const t = performance.now(); const value = fn(); const took = performance.now() - t;
+    this.kept.set(key, { value, until: took < 20 ? 0 : t + took * 50 });
+    return value;
   }
 
   // What to look up next: first your names, then the others of this round, then the rest
@@ -144,20 +172,19 @@ class AutoDb {
         else this.q(`UPDATE names SET tried=CASE front WHEN 1 THEN ? ELSE ? END, state=${FAILED} WHERE name=?`).run(now, now - (REST_DAYS - 1) * DAY, r.name); // one of the rest: again tomorrow
       }
     });
-    if (this.counted && this.counted.total < 20000) this.counted = null;
     return added;
   }
 
   progress(round) {
     const n = (sql, ...a) => this.q(`SELECT COUNT(*) AS n FROM names WHERE ${sql}`).get(...a).n;
-    return { front: { done: n('front=1 AND tried>=?', round), total: n('front=1') }, rest: { done: n('front=0 AND tried>0'), total: n('front=0') } };
+    return { front: { done: n('front=1 AND tried>=?', round), total: n('front=1') }, rest: this.slow('rest', () => ({ done: n('front=0 AND tried>0'), total: n('front=0') })) };
   }
-  // Counting a million names takes a moment, so big lists are counted every 10 seconds at most
   counts() {
-    if (this.counted && Date.now() - this.counted.when < 10000) return this.counted;
-    const r = this.q(`SELECT COUNT(*) AS total, ifnull(SUM(at>0),0) AS stored, ifnull(SUM(at>0 AND own IS NOT NULL),0) AS own, ifnull(SUM(at>0 AND own IS NULL AND asked IS NOT NULL),0) AS asked, ifnull(SUM(at>0 AND own IS NULL AND asked IS NULL AND pop IS NOT NULL),0) AS popular, ifnull(SUM(state=${MISSING}),0) AS missing, ifnull(SUM(state=${FAILED}),0) AS failed FROM names`).get();
-    let bytes = 0; for (const x of ['', '-wal']) try { bytes += fs.statSync(this.file + x).size; } catch { /* not there */ }
-    return (this.counted = { ...r, bytes, when: Date.now() });
+    return this.slow('counts', () => {
+      const r = this.q(`SELECT COUNT(*) AS total, ifnull(SUM(at>0),0) AS stored, ifnull(SUM(at>0 AND own IS NOT NULL),0) AS own, ifnull(SUM(at>0 AND own IS NULL AND asked IS NOT NULL),0) AS asked, ifnull(SUM(at>0 AND own IS NULL AND asked IS NULL AND pop IS NOT NULL),0) AS popular, ifnull(SUM(state=${MISSING}),0) AS missing, ifnull(SUM(state=${FAILED}),0) AS failed FROM names`).get();
+      let bytes = 0; for (const x of ['', '-wal']) try { bytes += fs.statSync(this.file + x).size; } catch { /* not there */ }
+      return { ...r, bytes };
+    });
   }
   search(q, limit = 300) {
     const ip = isIp(q) ? ipBytes(q) : null;
@@ -193,11 +220,11 @@ class AutoReader {
   close() { if (this.db) try { this.db.close(); } catch { /* closed */ } this.db = null; }
 }
 
-// Goes through the names, round by round. config() -> settings.auto; own(), asked() -> names; popular(country, max) ->
-// iterable of names; country() -> the one that applies; resolve(names) -> results, see AutoDb.save
+// Goes through the names, round by round. config() -> settings.auto; own(), asked() -> names; popular(countries, max) ->
+// iterable of [name, place]; countries(chosen) -> the ones that apply; resolve(names) -> results, see AutoDb.save
 class AutoJob {
-  constructor({ db, config, own, asked, popular, country, resolve, now = Date.now, rate = REST_RATE }) {
-    Object.assign(this, { db, config, own, asked, popular, country, resolve, now, rate });
+  constructor({ db, config, own, asked, popular, countries, resolve, now = Date.now, rate = REST_RATE }) {
+    Object.assign(this, { db, config, own, asked, popular, countries, resolve, now, rate });
     this.state = { running: false, phase: null, error: null, note: null, last: 0 };
     this.again = false; this.wake = () => {}; this.idle = Promise.resolve();
   }
@@ -244,14 +271,15 @@ class AutoJob {
     this.db.setNames('own', this.own());
     this.db.setNames('asked', c.top ? await this.asked(c.top) : []);
     this.state.note = null;
-    const have = this.db.get('popular') || {}; const country = c.popular ? this.country(c.country) : null;
+    const have = this.db.get('popular') || {}; const countries = [...new Set(this.countries(c.lists))]; const key = [...countries].sort().join();
+    const same = (have.lists || have.country) === key; // "country": before 0.7
     let complete = true;
-    if (c.popular && !(have.country === country && have.max >= c.popular && round - have.at < 7 * DAY)) {
+    if (c.popular && !(same && have.max >= c.popular && round - have.at < 7 * DAY)) {
       try {
-        const count = await this.db.setPopular(this.popular(country, c.popular));
+        const count = await this.db.setPopular(this.popular(countries, c.popular), countries.length);
         if (!count) throw new Error('the list is empty');
-        this.db.set('popular', { country, max: c.popular, at: round });
-      } catch (e) { this.state.note = `The list of popular websites could not be downloaded: ${e.message}`; complete = have.country === country; }
+        this.db.set('popular', { lists: key, max: c.popular, at: round });
+      } catch (e) { this.state.note = `The list of popular websites could not be downloaded: ${e.message}`; complete = same; }
     } else if ((have.max || 0) > c.popular) { await this.db.limitPopular(c.popular); this.db.set('popular', { ...have, max: c.popular }); }
     if (complete) await this.db.sweep();
     this.db.set('round', round);

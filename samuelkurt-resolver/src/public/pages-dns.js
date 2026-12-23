@@ -152,8 +152,21 @@ VIEWS.names = async () => {
   const amountWire = (id, max, changed = () => {}) => { const s = $(`#${id}`); const n = $(`#${id}n`); n.max = max; s.onchange = () => { n.hidden = s.value !== 'own'; n.required = !n.hidden; if (!n.hidden) n.focus(); changed(); }; n.oninput = changed; n.required = !n.hidden; };
   // What a big list costs, before you save it
   const autoCost = () => {
-    const n = Math.min(auto.all, amount('apop')); const more = n - auto.front;
-    $('#acost').innerHTML = more > 0 ? `<div class="notice info small">${n === auto.all ? 'All websites on the list, just under a million' : `${fmt(n)} websites`}: about <b>${size(n * 130)}</b> on your Umbrel. The top ${fmt(auto.front)} are looked up in every round. The others follow in the background, at most ${auto.rate} a second so your internet connection stays free: <b>${hours(more / auto.speed / 3600)}</b>, longer on a slow line, and roughly ${size(more * 6000)} of data for the first time, then once every 30 days.</div>` : '';
+    const n = Math.min(auto.all, amount('apop')); const k = autoLists.length; const several = k > 1; const more = n * k - auto.front;
+    $('#acost').innerHTML = more > 0 ? `<div class="notice info small">${several ? `Up to ${fmt(n * k)} websites from ${k} lists, usually far fewer, because small countries have short lists and many websites are on several` : n === auto.all ? 'All websites on the list, up to a million' : `${fmt(n)} websites`}: ${several ? 'at most' : 'about'} <b>${size(n * k * 130)}</b> on your Umbrel. The top ${fmt(Math.floor(auto.front / k))}${several ? ' of each list' : ''} are looked up in every round. The others follow in the background, at most ${auto.rate} a second so your internet connection stays free: ${several ? 'up to ' : ''}<b>${hours(more / auto.speed / 3600)}</b>, longer on a slow line, and ${several ? 'up to' : 'roughly'} ${size(more * 6000)} of data for the first time, then once every 30 days.</div>` : '';
+  };
+  // Whose popular websites: one or more lists, each a chip that can be removed
+  let autoLists = [];
+  const drawLists = () => {
+    const a = auto;
+    const label = (c) => (c === 'auto' ? `your country (${a.home === 'world' ? 'time zone unknown: worldwide' : country(a.home)})` : c === 'world' ? 'worldwide' : country(c));
+    const there = (c) => autoLists.includes(c) || (c === a.home && autoLists.includes('auto')) || (c === 'auto' && autoLists.includes(a.home));
+    const more = ['auto', 'world', ...a.countries.slice().sort((x, y) => country(x).localeCompare(country(y)))].filter((c) => !there(c));
+    const box = $('#alands');
+    box.innerHTML = `<span class="chips">${autoLists.map((c) => `<span class="chip">${esc(label(c))}${autoLists.length > 1 ? ` <button type="button" class="chipx" data-x="${c}" aria-label="Remove ${esc(label(c))}">×</button>` : ''}</span>`).join('')}</span>${autoLists.length < 10 ? `<select id="aland" aria-label="Add a list">${options([['', 'add a country …'], ...more.map((c) => [c, label(c)])], '')}</select>` : ''}`;
+    if ($('#aland')) $('#aland').onchange = (e) => { if (!e.target.value) return; autoLists = [...autoLists, e.target.value]; drawLists(); if ($('#aland')) $('#aland').focus(); };
+    $$('.chipx', box).forEach((b) => { b.onclick = () => { autoLists = autoLists.filter((c) => c !== b.dataset.x); drawLists(); }; });
+    autoCost();
   };
   const drawNames = () => {
     const a = auto; const el = $('#anames'); if (!el || a.error) return;
@@ -168,25 +181,25 @@ VIEWS.names = async () => {
     const el = $('#auto'); if (!el) return;
     if (auto.error) { el.innerHTML = `<h2>Automatic list</h2><p class="notice err">${esc(auto.error)}</p>`; auto = null; return; }
     const a = auto; const top = (...n) => [[0, 'no'], ...n.map((x) => [x, `the top ${fmt(x)}`])];
-    const lands = a.countries.map((c) => [c, country(c)]).sort((x, y) => x[1].localeCompare(y[1]));
+    autoLists = a.lists.slice();
     el.innerHTML = `<div class="head tight"><h2>Automatic list</h2>${switchHtml('aon', a.enabled, 'Automatic list')}</div>
       <p class="small muted">Looks up names by itself, before anyone asks, and keeps the answers here. Because addresses change, it does so again and again. Your devices get these answers at once, and they keep working when looking up names fails.</p>
       <div id="astatus"></div>
       <form id="af">
         ${opt('Popular websites', 'Also ones nobody at home has opened yet. Which sites are popular comes from Google\'s Chrome statistics, downloaded from GitHub once a week. Sites for adults and gambling are left out.', amountHtml('apop', [...top(100, 1000, 5000, 50000), [a.all, 'all of them']], a.popular))}
         <div id="acost"></div>
-        ${opt('Popular where', '', `<select id="aland">${options([['auto', a.home === 'world' ? 'your country (time zone unknown: worldwide)' : `your country (${country(a.home)})`], ['world', 'worldwide'], ...lands], a.country)}</select>`)}
+        ${opt('Popular where', 'Up to 10 lists. The amount above counts for each of them; a website on several lists is stored once.', '<div id="alands"></div>')}
         ${opt('What your devices ask most', a.logged ? 'Taken from the query log of the last 30 days, asked at least 3 times. Blocked names are left out.' : 'Needs names in the query log; they are hidden now (Settings, Privacy).', amountHtml('atop', top(100, 500, 1000, 5000), a.top))}
         <label class="f"><span>Your own names or web addresses</span><textarea id="atext" rows="6" spellcheck="false" placeholder="https://de.wikipedia.org/wiki/DNS&#10;heise.de&#10;github.com, umbrel.com">${esc(a.text)}</textarea><small>One per line, or separated by commas. From a web address only the name counts. For <code>heise.de</code>, <code>www.heise.de</code> comes along.</small></label>
-        ${opt('Go through them', `Your own names, what your devices ask and the top ${fmt(a.front)} websites. Names in use are kept current in between, too.`, `<select id="amin">${options([[15, 'every 15 minutes'], [60, 'every hour'], [360, 'every 6 hours'], [1440, 'once a day']], a.minutes)}</select>`)}
+        ${opt('Go through them', `Your own names, what your devices ask and the top ${fmt(a.front)} websites, shared equally between the lists. Names in use are kept current in between, too.`, `<select id="amin">${options([[15, 'every 15 minutes'], [60, 'every hour'], [360, 'every 6 hours'], [1440, 'once a day']], a.minutes)}</select>`)}
         <div class="row spaced-s"><label class="btnlike small">Import a file …<input type="file" id="afile" accept=".txt,.csv,.list,.html,text/plain,text/csv"></label><span class="grow"></span><button class="primary" id="asave">${a.enabled ? 'Save and go through them now' : 'Turn on and go through them'}</button></div></form>
       <div id="anames"></div>
       <p class="small muted">Order: your entries and DNS lists first, then blocking, then this list. So it never brings back a blocked name.</p>`;
     drawStatus(); drawNames();
-    amountWire('apop', a.all, autoCost); amountWire('atop', 10000); autoCost();
+    amountWire('apop', a.all, autoCost); amountWire('atop', 10000); drawLists();
     // the button and the switch always take what is in the form, saved or not
     const put = async (enabled) => {
-      const r = await save('PUT', 'auto', { enabled, text: $('#atext').value, popular: Math.min(a.all, amount('apop')), country: $('#aland').value, top: Math.min(10000, amount('atop')), minutes: Number($('#amin').value) }, enabled ? 'Saved. Going through the names now.' : 'The automatic list is off.');
+      const r = await save('PUT', 'auto', { enabled, text: $('#atext').value, popular: Math.min(a.all, amount('apop')), lists: autoLists, top: Math.min(10000, amount('atop')), minutes: Number($('#amin').value) }, enabled ? 'Saved. Going through the names now.' : 'The automatic list is off.');
       if (r.names && r.names.skipped) toast(`${plural(r.names.skipped, 'line')} without a usable name.`, true);
       auto = null; await drawAuto();
     };

@@ -207,10 +207,10 @@ test('automatic list: names from any text', () => {
 // a list with a clock of its own; answers: name -> 'missing' | 'failed' | address
 function autoWorld(t, { config = {}, popular = [], own = [], asked = [], dir = tmp(t) } = {}) {
   const { AutoDb, AutoReader, AutoJob } = require('../lib/auto');
-  const w = { dir, time: 1.8e12, calls: [], loads: [], answers: {}, down: false, own, popular, config: { enabled: true, popular: 0, country: 'world', top: 0, minutes: 60, ...config } };
+  const w = { dir, time: 1.8e12, calls: [], loads: [], answers: {}, down: false, own, popular, config: { enabled: true, popular: 0, lists: ['world'], top: 0, minutes: 60, ...config } };
   w.db = new AutoDb(dir); t.after(() => w.db.close());
-  w.job = new AutoJob({ db: w.db, rate: 1e9, now: () => w.time, config: () => w.config, own: () => w.own, asked: async () => asked, country: (c) => c,
-    popular: async function* list(country, max) { w.loads.push([country, max]); if (w.down) throw new Error('offline'); yield* w.popular.slice(0, max); },
+  w.job = new AutoJob({ db: w.db, rate: 1e9, now: () => w.time, config: () => w.config, own: () => w.own, asked: async () => asked, countries: (chosen) => chosen.map((c) => (c === 'auto' ? 'world' : c)),
+    popular: async function* list(countries, max) { w.loads.push([countries.join(), max]); if (w.down) throw new Error('offline'); const all = countries.map((c) => (Array.isArray(w.popular) ? w.popular : w.popular[c]).slice(0, max)); for (let i = 0; i < max; i++) for (const l of all) if (l[i]) yield [l[i], i]; },
     resolve: async (names) => { w.time += 10; w.calls.push(names); return names.map((name) => { const x = w.down ? 'failed' : w.answers[name] || '9.9.9.9'; return /\d/.test(x) ? { name, status: 'ok', a: [x, '8.8.8.8'], aaaa: ['2001:db8::1'], cnames: ['x.net', 'y.net'], ttl: 60 } : { name, status: x }; }); } });
   w.reader = new AutoReader(dir); t.after(() => w.reader.close());
   return w;
@@ -255,9 +255,25 @@ test('automatic list: any amount of websites, the front in every round, the rest
   w.config.popular = 7; await w.job.start(); s = w.job.status();
   assert.deepEqual([w.loads.length, s.stored, s.progress.rest.total, w.reader.has('s7.net'), w.reader.has('s6.net'), w.reader.has('s5100.net')], [2, 9, 0, false, true, true], 'fewer: nothing to download');
   assert.ok(s.bytes < 200000, `the space is free again: ${s.bytes}`);
-  w.popular = ['other.it']; w.config.country = 'it'; w.down = true; await w.job.start();
+  w.popular = ['other.it']; w.config.lists = ['it']; w.down = true; await w.job.start();
   assert.match(w.job.status().state.note, /could not be downloaded: offline/); assert.ok(w.reader.has('s6.net'));
   w.down = false; await w.job.start(); assert.deepEqual([w.reader.has('s6.net'), w.reader.has('other.it'), w.job.status().state.note], [false, true, null]);
+});
+
+test('automatic list: several lists, each with the same share, every website once', async (t) => {
+  const list = (c) => Array.from({ length: 3000 }, (_, i) => (i % 3 ? `${c}${i}.com` : `shared${i}.com`));
+  const w = autoWorld(t, { popular: { world: list('w'), at: list('a'), ch: list('c') }, config: { popular: 3000, lists: ['auto', 'at', 'world'] } });
+  await w.job.start(); let s = w.job.status();
+  assert.deepEqual([w.loads, s.stored, s.progress.front.total], [[['world,at', 3000]], 5000, 4166], 'your country is one of them: once');
+  assert.equal(w.db.q('SELECT MAX(pop) AS n FROM names WHERE front=1').get().n, 2499);
+  w.config.lists = ['at', 'world']; await w.job.start(); assert.equal(w.loads.length, 1, 'the same lists in another order');
+  w.config.popular = 30; await w.job.start(); assert.deepEqual([w.job.status().stored, w.loads.length], [50, 1], '30 of each, 10 of them on both');
+  w.config.lists = ['ch', 'at', 'world']; await w.job.start(); s = w.job.status();
+  assert.deepEqual([w.loads.at(-1), s.stored, s.progress.front.total], [['ch,at,world', 30], 70, 70]);
+  w.config.lists = ['ch']; await w.job.start(); assert.deepEqual([w.job.status().stored, w.reader.has('a1.com'), w.reader.has('c1.com'), w.reader.has('shared3.com')], [30, false, true, true]);
+  // 0.6 knew one country
+  w.db.set('popular', { country: 'ch', max: 30, at: w.time }); const n = w.loads.length; await w.job.start(); assert.equal(w.loads.length, n);
+  assert.deepEqual([{ country: 'at' }, { lists: ['at', 'auto', 'at', 'xx'] }, { lists: [] }, {}].map((x) => normalise({ ...defaults(), auto: x }).auto.lists), [['at'], ['at', 'auto'], ['auto'], ['auto']]);
 });
 
 test('automatic list: new names during a round, no internet, switched off, older version, damaged file', async (t) => {
@@ -283,7 +299,7 @@ test('automatic list: new names during a round, no internet, switched off, older
 
 test('popular websites: newest month, no more than needed, without adult and gambling sites', async () => {
   const popular = require('../lib/popular'); const zlib = require('node:zlib'); const { Readable } = require('node:stream');
-  const urls = []; const all = async (o) => { const out = []; for await (const n of popular.names({ open, now: new Date('2026-12-22'), ...o })) out.push(n); return out; };
+  const urls = []; const all = async (o) => { const out = []; for await (const [n] of popular.names({ open, now: new Date('2026-12-22'), ...o })) out.push(n); return out; };
   const rows = ['origin,rank', 'https://www.news.de,1000', 'https://pornsite.com,1000', 'https://a.bets.com,1000', 'http://shop.de:8080,1000', 'https://news.org,5000', ...Array.from({ length: 200000 }, (_, i) => `https://site${i}.net,10000`)];
   const reply = (status, body, enc) => { const s = Readable.from(body.length ? Array.from({ length: Math.ceil(body.length / 4096) }, (_, i) => body.subarray(i * 4096, i * 4096 + 4096)) : []); return { status, ok: status === 200, headers: { get: () => enc || null }, body: s }; };
   let big = null;
@@ -293,12 +309,16 @@ test('popular websites: newest month, no more than needed, without adult and gam
     if (/csv\.gz$/.test(url)) return (big = reply(200, zlib.gzipSync(rows.join('\n'))));
     return /gambling/.test(url) ? reply(200, zlib.gzipSync('# list\nbets.com\n'), 'gzip') : reply(500, Buffer.alloc(0));
   };
-  const got = await all({ country: 'de', max: 10 });
+  const got = await all({ countries: ['de'], max: 10 });
   assert.deepEqual([got.length, got.slice(0, 4)], [10, ['www.news.de', 'shop.de', 'news.org', 'site0.net']]);
   assert.match(urls.at(-1), /country\/de\/202611\.csv\.gz$/);
   await new Promise((r) => setImmediate(r)); // the download is closed right after
   assert.ok(big.body.destroyed && !big.body.readableEnded, 'the rest is not downloaded');
-  assert.equal((await all({ country: 'world' })).length, 200003, 'all of them');
+  assert.equal((await all({ countries: ['world'] })).length, 200003, 'all of them');
+  assert.deepEqual(await all({ countries: ['de', 'at'], max: 2 }), ['www.news.de', 'www.news.de', 'shop.de', 'shop.de'], 'in turns');
+  const some = async (u) => (/country\/ch/.test(u) ? reply(403, Buffer.alloc(0)) : open(u));
+  await assert.rejects(all({ countries: ['de', 'ch'], open: some, max: 2 }), /ch: the server answers with error 403/);
+  await new Promise((r) => setImmediate(r)); assert.ok(big.body.destroyed, 'the other download is closed');
   const set = new popular.NameSet(); for (let i = 0; i < 300000; i++) set.add(`n${i}.example`);
   let wrong = 0; for (let i = 0; i < 300000; i++) if (!set.has(`n${i}.example`) || set.has(`m${i}.example`)) wrong++;
   assert.deepEqual([set.size, wrong], [300000, 0]);

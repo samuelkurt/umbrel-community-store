@@ -103,7 +103,7 @@ test('from an empty folder to a blocked ad, and everything around it', { timeout
   await dns('rarely.example');
   await until(async () => (await api('GET', 'queries?domain=often')).rows.length === 4, 'log');
   // popular websites as if downloaded an hour ago
-  const seed = new AutoDb(data); await seed.setPopular(['never-asked.example', 'site.example', 'missing-too.example', ...Array.from({ length: 5120 }, (_, i) => `web${i}.example`)]); seed.set('popular', { country: 'world', max: 1000000, at: Date.now() - 3600e3 }); seed.close();
+  const seed = new AutoDb(data); await seed.setPopular(['never-asked.example', 'site.example', 'missing-too.example', ...Array.from({ length: 5120 }, (_, i) => `web${i}.example`)].map((n, i) => [n, i])); seed.set('popular', { lists: 'world', max: 1000000, at: Date.now() - 3600e3 }); seed.close();
   const au = await api('PUT', 'auto', { enabled: true, popular: 5123, top: 77, minutes: 60, text: 'https://site.example/page?x=1\nmissing.example\nmine.example' });
   assert.deepEqual([au.code, au.names.names.length, au.settings.auto.popular, au.settings.auto.top], [200, 6, 5123, 77], 'any amount');
   const list = await until(async () => { const r = await api('GET', 'auto'); return r.at && r.progress.rest.done >= 60 && r; }, 'first round', 20000);
