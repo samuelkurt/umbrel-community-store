@@ -24,13 +24,17 @@ it does exactly that, without asking anybody.
   file. Understood: `wikipedia.org 185.15.58.224`, `wikipedia.org A 185.15.58.224`, `wikipedia.org = 185.15.58.224`,
   output of `dig`, hosts files, tables (CSV), dnsmasq (`address=/…/…`), `*.example.org`, comments with `#`.
 - **Automatic list:** looks up names before anyone asks, stores where they lead and does so again every 15 minutes to once
-  a day. The names come from three sources: popular websites of your country or worldwide (top 100 to 5,000, without adult
-  and gambling sites), what your devices ask most (from the query log), and names, web addresses or a file you enter. At
-  most 10,000 names. It only looks up addresses, it never opens the websites. A name in use is looked up again in the
+  a day. The names come from three sources: popular websites of your country or worldwide (any amount up to the whole
+  list of nearly a million, without adult and gambling sites), what your devices ask most (from the query log), and names,
+  web addresses or a file you enter (up to 10,000 each). It only looks up addresses, it never opens the websites. A name in use is looked up again in the
   background as soon as its answer runs out. The list of popular websites is the Chrome User Experience Report (Google, CC
   BY 4.0), downloaded weekly from GitHub ([world](https://github.com/zakird/crux-top-lists),
   [countries](https://github.com/InternetHealthReport/crux-top-lists-country)). If a name cannot be looked up, its last known answer stays; if nobody
   refreshes the list any more, a real lookup goes first and the list only helps out when that fails.
+  Your own names, what your devices ask and the top 5,000 websites are looked up in every round. Beyond that, websites
+  follow in the background, at most 10 a second, and then once every 30 days. All of them take about 130 MB, at least 28
+  hours and roughly 6 GB of data for the first pass. An answer older than two rounds only helps out when a real lookup
+  fails; as soon as someone uses such a name, it is kept current.
 - **What the resolver remembers:** the answers in the cache; "Keep" makes one an entry of your own.
 
 Order: single entries, then the lists from top to bottom, then blocking, then the automatic list, then a lookup. Your own
@@ -110,8 +114,8 @@ umbrelOS lets only this path through without its login.
 ## Data folder
 
 `settings.json`, `queries.db` (query log), `blocklists/` (lists, ready for the engine), `custom/` (your own block and allow
-lists as you wrote them), `dns/` (your DNS lists and the
-automatic list), `notices.json`, `tls/` (your certificate), `unbound/` and `dhcp/` (config the engine writes, DHCP leases),
+lists as you wrote them), `dns/` (your DNS lists; the
+automatic list is `auto.db`), `notices.json`, `tls/` (your certificate), `unbound/` and `dhcp/` (config the engine writes, DHCP leases),
 `run/` (sockets).
 
 ## Development
@@ -127,7 +131,7 @@ Needs Node 26 (the version in the containers). `engine.js` and `server.js` run o
 ## Verified and not verified
 
 Verified on a Mac with Node 26 and the real Unbound 1.26.3, from the packed archive:
-- 39 automated tests, among them panel and engine as two processes with real sockets.
+- 41 automated tests, among them panel and engine as two processes with real sockets.
 - Recursion, DNSSEC (signed, forged), forwarding to all 16 suggested servers over plain DNS, TLS and HTTPS, a dead server
   first in the list, Unbound killed and started again.
 - Groups, regex, services, safe search, CNAME inspection, schedules, encrypted DNS for devices, time server.

@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
+const { AutoDb } = require('../lib/auto');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const wire = require('../lib/wire');
@@ -101,26 +102,25 @@ test('from an empty folder to a blocked ad, and everything around it', { timeout
   for (let i = 0; i < 4; i++) await dns('often.example');
   await dns('rarely.example');
   await until(async () => (await api('GET', 'queries?domain=often')).rows.length === 4, 'log');
-  fs.writeFileSync(path.join(data, 'dns', 'popular.json'), JSON.stringify({ country: 'world', at: Date.now(), names: ['never-asked.example', 'site.example', 'missing-too.example', ...Array.from({ length: 150 }, (_, i) => `web${i}.example`)] }));
-  const au = await api('PUT', 'auto', { enabled: true, popular: 100, top: 100, minutes: 60, text: 'https://site.example/page?x=1\nmissing.example\nmine.example' });
-  assert.deepEqual([au.code, au.names.names.length], [200, 6]);
-  const list = await until(async () => { const r = await api('GET', 'auto'); return r.at && !r.state.running && r; }, 'first round');
-  const stored = list.entries.map((x) => x.name);
-  assert.ok(['site.example', 'www.site.example', 'often.example', 'never-asked.example', 'web96.example'].every((n) => stored.includes(n)) && !stored.includes('rarely.example') && !stored.includes('web97.example'), String(stored));
-  assert.deepEqual([list.from.own, list.from.popular, list.from.added, list.state.note], [4, 98, list.count, null], 'popular websites nobody has asked for');
-  assert.deepEqual(list.missing.sort(), ['missing-too.example', 'missing.example', 'www.missing.example']);
-  // more names while a round is running, or right after it: they are in the next one without waiting
-  await api('PUT', 'auto', { text: 'https://site.example/\nmine.example\nfirst.example' }); await api('PUT', 'auto', { text: 'https://site.example/\nmine.example\nfirst.example\nsecond.example' });
+  // popular websites as if downloaded an hour ago
+  const seed = new AutoDb(data); await seed.setPopular(['never-asked.example', 'site.example', 'missing-too.example', ...Array.from({ length: 5120 }, (_, i) => `web${i}.example`)]); seed.set('popular', { country: 'world', max: 1000000, at: Date.now() - 3600e3 }); seed.close();
+  const au = await api('PUT', 'auto', { enabled: true, popular: 5123, top: 77, minutes: 60, text: 'https://site.example/page?x=1\nmissing.example\nmine.example' });
+  assert.deepEqual([au.code, au.names.names.length, au.settings.auto.popular, au.settings.auto.top], [200, 6, 5123, 77], 'any amount');
+  const list = await until(async () => { const r = await api('GET', 'auto'); return r.at && r.progress.rest.done >= 60 && r; }, 'first round', 20000);
+  const has = async (n) => (await api('GET', `auto?q=${n}`)).entries.some((x) => x.name === n);
+  assert.deepEqual([await has('www.site.example'), await has('often.example'), await has('never-asked.example'), await has('web4996.example'), await has('web5100.example'), await has('rarely.example')], [true, true, true, true, false, false]);
+  assert.deepEqual([list.missing.sort(), list.progress.front.done, list.progress.rest.total, list.state.phase, list.state.note], [['missing-too.example', 'missing.example', 'www.missing.example'], list.progress.front.total, 123, 'rest', null], 'the rest goes on in the background');
+  // more names at any time: they are in the next round without waiting
+  await api('PUT', 'auto', { popular: 100, text: 'https://site.example/\nmine.example\nfirst.example' }); await api('PUT', 'auto', { text: 'https://site.example/\nmine.example\nfirst.example\nsecond.example' });
   const more = await until(async () => { const r = await api('GET', 'auto?q=second'); return !r.state.running && r.found && r; }, 'round with more names');
-  assert.equal(more.count, list.count + 4);
-  assert.equal(more.found, 2);
+  assert.deepEqual([more.found, more.from.own, more.from.popular, more.progress.rest.total], [2, 8, 98, 0]);
   assert.equal(await dns('mine.example'), '0.0.0.0', 'on the automatic list and on a blocklist: stays blocked');
   internet = false;
   await api('POST', 'flush', {});
-  assert.deepEqual([await dns('site.example'), await dns('rarely.example')], ['93.184.216.34', 'SERVFAIL'], 'the internet is gone, the list still answers');
+  assert.deepEqual([await dns('site.example'), await dns('web90.example'), await dns('rarely.example')], ['93.184.216.34', '93.184.216.34', 'SERVFAIL'], 'the internet is gone, the list still answers');
   await api('PUT', 'auto', {});
   const bad = await until(async () => { const r = await api('GET', 'auto'); return r.state.error && !r.state.running && r; }, 'round without internet');
-  assert.ok(/stay in use/.test(bad.state.error) && bad.count === more.count);
+  assert.ok(/stay in use/.test(bad.state.error) && bad.stored === more.stored);
   internet = true;
   await api('PUT', 'auto', { enabled: false });
   assert.equal((await api('GET', 'auto')).state.running, false);

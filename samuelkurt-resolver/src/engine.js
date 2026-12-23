@@ -15,7 +15,7 @@ const { Notices } = require('./lib/notices');
 const netinfo = require('./lib/netinfo');
 const dhcp = require('./lib/dhcp');
 const { parseRecords } = require('./lib/records');
-const auto = require('./lib/auto');
+const { AutoReader } = require('./lib/auto');
 const ntp = require('./lib/ntp');
 const ipc = require('./lib/ipc');
 const wire = require('./lib/wire');
@@ -127,9 +127,10 @@ function dnsList(l) {
   return { name: l.name, records };
 }
 
+let autoList = null;
 function loadAuto(s) {
-  const v = s.auto.enabled ? auto.read(DATA) : null;
-  core.setAuto(v && v.names, s.auto.minutes * 60000 * 2 + 30 * 60000); // two rounds may fail before a real lookup goes first
+  if (!s.auto.enabled) { if (autoList) autoList.close(); autoList = null; } else autoList = autoList || new AutoReader(DATA);
+  core.setAuto(autoList, s.auto.minutes * 60000 * 2 + 30 * 60000); // two rounds may fail before a real lookup goes first
 }
 // Addresses of one name straight from Unbound, past our own lists and cache (or the list would only ever confirm itself)
 async function resolveName(name) {
@@ -303,7 +304,6 @@ const routes = {
     await Promise.all(Array.from({ length: 12 }, async () => { while (todo.length) { const name = todo.shift(); const r = bad < 12 ? await resolveName(name) : { name, status: 'failed' }; bad = r.status === 'failed' ? bad + 1 : 0; out.push(r); } }));
     return { results: out };
   },
-  'POST /auto': async () => { loadAuto(settings.value); return { names: core.auto ? core.auto.size : 0 }; },
   'GET /lookup': async ({ host }) => { const a = wire.inspect(await channel.ask(wire.buildQuery(host, 'A'), 8000)); return { addresses: a.addresses }; },
   'GET /network': async () => { await devices(); return { neighbours: neighbours.map((n) => ({ ...n, name: core.client(n.ip).name, groups: core.client(n.ip).groups })), leases, gateway }; },
   'GET /client': async ({ ip }) => { const c = core.client(ip); return { ip: c.ip, mac: c.mac, name: c.name, groups: c.groups }; },

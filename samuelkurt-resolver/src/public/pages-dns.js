@@ -123,27 +123,42 @@ VIEWS.names = async () => {
   };
   // The automatic list has a card of its own. While a round runs, only its status line is refreshed, never the form.
   let auto = null; let autoTimer = null; let autoFilter = '';
-  const loadAuto = async () => { auto = await api('GET', `auto?q=${encodeURIComponent(autoFilter)}`).catch((e) => ({ error: e.message })); };
+  const loadAuto = async (names = true) => { const old = auto; auto = await api('GET', `auto?${names ? `q=${encodeURIComponent(autoFilter)}` : 'names=0'}`).catch((e) => ({ error: e.message })); if (!names && old && !auto.error) auto = { ...old, ...auto }; };
+  const size = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(b / 1e6))} MB`);
+  const hours = (h) => (h < 1.5 ? 'about an hour' : h < 36 ? `about ${Math.round(h)} hours` : `about ${Math.round(h / 24)} days`);
   const country = (c) => { try { return new Intl.DisplayNames(['en'], { type: 'region' }).of(c.toUpperCase()); } catch { return c.toUpperCase(); } };
   const autoStatus = (a) => {
     if (!a.enabled) return '';
-    const f = a.from;
-    const from = f ? [f.own && `${fmt(f.own)} you entered`, f.asked && `${fmt(f.asked)} your devices ask for`, f.popular && plural(f.popular, 'popular website')].filter(Boolean).join(', ') : '';
-    const text = a.state.running ? (a.state.total ? `Going through the names: <b>${fmt(a.state.done)} of ${fmt(a.state.total)}</b> … What is found is used right away.` : 'Collecting the names …')
-      : a.state.error ? esc(a.state.error)
-        : a.at ? `<b>${plural(a.count, 'name')}</b> stored${from ? ` (${from})` : ''}. Last round ${ago(a.at)}${f ? `, ${f.added ? `${fmt(f.added)} new` : 'no new names'}` : ''}.${a.missing.length ? ` ${plural(a.missing.length, 'name does', 'names do')} not exist or have no address.` : ''}${a.failed.length ? ` ${plural(a.failed.length, 'name')} could not be looked up this time.` : ''}` : 'The first round starts in a moment.';
-    return `<div class="notice ${a.state.error && !a.state.running ? 'err' : 'info'} small" aria-live="polite">${text}</div>${a.state.note ? `<div class="notice warn small">${esc(a.state.note)}</div>` : ''}`;
+    const f = a.from; const p = a.progress; const run = a.state.running;
+    const from = [f.own && `${fmt(f.own)} you entered`, f.asked && `${fmt(f.asked)} your devices ask for`, f.popular && plural(f.popular, 'popular website')].filter(Boolean).join(', ');
+    const text = run && a.state.phase === 'names' ? 'Collecting the names …'
+      : run && a.state.phase === 'front' ? `Going through the names: <b>${fmt(p.front.done)} of ${fmt(p.front.total)}</b> … What is found is used right away.`
+        : a.state.error ? esc(a.state.error)
+          : a.at ? `<b>${plural(a.stored, 'name')}</b> stored${from ? ` (${from})` : ''}, ${size(a.bytes)}. Last round ${ago(a.at)}, ${f.added ? `${fmt(f.added)} new` : 'no new names'}.${a.missingCount ? ` ${plural(a.missingCount, 'name does', 'names do')} not exist or have no address.` : ''}${a.failedCount ? ` ${plural(a.failedCount, 'name')} could not be looked up last time.` : ''}` : 'The first round starts in a moment.';
+    const left = p.rest.total - p.rest.done;
+    const rest = p.rest.total && left > 0 && !(a.state.error && !run) ? `<div class="notice info small">In the background, at most ${a.rate} a second: <b>${fmt(p.rest.done)} of ${fmt(p.rest.total)}</b> further websites looked up, ${hours(left / a.speed / 3600)} to go.<progress max="${p.rest.total}" value="${p.rest.done}"></progress></div>` : '';
+    return `<div class="notice ${a.state.error && !run ? 'err' : 'info'} small" aria-live="polite">${text}</div>${rest}${a.state.note ? `<div class="notice warn small">${esc(a.state.note)}</div>` : ''}`;
   };
   const drawStatus = () => {
     if (!$('#astatus') || auto.error) return;
     $('#astatus').innerHTML = autoStatus(auto);
     clearTimeout(autoTimer);
-    if (auto.state.running || (auto.enabled && !auto.at && !auto.state.error)) autoTimer = setTimeout(async () => { if (!$('#auto')) return; await loadAuto(); drawStatus(); if (!auto.error && !auto.state.running) drawNames(); }, 1200);
+    const busy = auto.state.running && auto.state.phase !== 'rest';
+    if (auto.enabled) autoTimer = setTimeout(async () => { if (!$('#auto')) return; const was = busy; await loadAuto(false); if (auto.error) return; if (was && !(auto.state.running && auto.state.phase !== 'rest')) { await loadAuto(); drawNames(); } drawStatus(); }, busy || (!auto.at && !auto.state.error) ? 1200 : 10000);
+  };
+  // An amount: a few to choose from, or any other
+  const amountHtml = (id, list, value) => { const known = list.some(([v]) => v === value); return `<select id="${id}">${options([...list, ['own', 'another amount …']], known ? value : 'own')}</select><input type="number" id="${id}n" class="num" min="0" step="1" aria-label="Amount" value="${known ? '' : value}"${known ? ' hidden' : ''}>`; };
+  const amount = (id) => ($(`#${id}`).value === 'own' ? Number($(`#${id}n`).value) : Number($(`#${id}`).value));
+  const amountWire = (id, max, changed = () => {}) => { const s = $(`#${id}`); const n = $(`#${id}n`); n.max = max; s.onchange = () => { n.hidden = s.value !== 'own'; n.required = !n.hidden; if (!n.hidden) n.focus(); changed(); }; n.oninput = changed; n.required = !n.hidden; };
+  // What a big list costs, before you save it
+  const autoCost = () => {
+    const n = Math.min(auto.all, amount('apop')); const more = n - auto.front;
+    $('#acost').innerHTML = more > 0 ? `<div class="notice info small">${n === auto.all ? 'All websites on the list, just under a million' : `${fmt(n)} websites`}: about <b>${size(n * 130)}</b> on your Umbrel. The top ${fmt(auto.front)} are looked up in every round. The others follow in the background, at most ${auto.rate} a second so your internet connection stays free: <b>${hours(more / auto.speed / 3600)}</b>, longer on a slow line, and roughly ${size(more * 6000)} of data for the first time, then once every 30 days.</div>` : '';
   };
   const drawNames = () => {
     const a = auto; const el = $('#anames'); if (!el || a.error) return;
     const open = $('#anames details') && $('#anames details').open; const typing = document.activeElement === $('#afl');
-    el.innerHTML = a.count ? `<details class="spaced"${open ? ' open' : ''}><summary>Show the ${plural(a.count, 'name')}</summary><input type="search" id="afl" class="spaced-s" placeholder="Filter by name or address" value="${esc(autoFilter)}"><div class="scroll"><table class="t"><tbody>${a.entries.map((e) => `<tr><td class="mono wrap wide">${esc(e.name)}</td><td class="mono small wrap">${esc([...e.a, ...e.aaaa].join(', '))}</td><td class="small muted nowrap">${ago(e.at)}</td></tr>`).join('') || '<tr><td>No name matches.</td></tr>'}</tbody></table></div>${a.found > a.entries.length ? `<p class="small muted">The first ${a.entries.length} of ${fmt(a.found)}.</p>` : ''}${a.missing.length ? `<p class="small muted wrap">Without an address: ${a.missing.slice(0, 40).map(esc).join(', ')}${a.missing.length > 40 ? ' …' : ''}</p>` : ''}</details>` : '';
+    el.innerHTML = a.stored ? `<details class="spaced"${open ? ' open' : ''}><summary>Show the names</summary><input type="search" id="afl" class="spaced-s" placeholder="Part of a name, or a whole IP address" value="${esc(autoFilter)}"><div class="scroll"><table class="t"><tbody>${a.entries.map((e) => `<tr><td class="mono wrap wide">${esc(e.name)}</td><td class="mono small wrap">${esc([...e.a, ...e.aaaa].join(', '))}</td><td class="small muted nowrap">${ago(e.at)}</td></tr>`).join('') || '<tr><td>No name matches.</td></tr>'}</tbody></table></div>${a.found > a.entries.length ? `<p class="small muted">The first ${a.entries.length} of ${fmt(a.found)}.</p>` : ''}${a.missing.length ? `<p class="small muted wrap">Without an address: ${a.missing.map(esc).join(', ')}${a.missingCount > a.missing.length ? ' …' : ''}</p>` : ''}</details>` : '';
     const f = $('#afl'); if (!f) return;
     if (typing) { f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
     let w; f.oninput = () => { autoFilter = f.value.trim(); clearTimeout(w); w = setTimeout(async () => { await loadAuto(); drawNames(); }, 300); };
@@ -152,24 +167,26 @@ VIEWS.names = async () => {
     if (!auto) await loadAuto();
     const el = $('#auto'); if (!el) return;
     if (auto.error) { el.innerHTML = `<h2>Automatic list</h2><p class="notice err">${esc(auto.error)}</p>`; auto = null; return; }
-    const a = auto; const top = (none) => [[0, none], [100, 'the top 100'], [500, 'the top 500'], [1000, 'the top 1,000'], [5000, 'the top 5,000']];
+    const a = auto; const top = (...n) => [[0, 'no'], ...n.map((x) => [x, `the top ${fmt(x)}`])];
     const lands = a.countries.map((c) => [c, country(c)]).sort((x, y) => x[1].localeCompare(y[1]));
     el.innerHTML = `<div class="head tight"><h2>Automatic list</h2>${switchHtml('aon', a.enabled, 'Automatic list')}</div>
       <p class="small muted">Looks up names by itself, before anyone asks, and keeps the answers here. Because addresses change, it does so again and again. Your devices get these answers at once, and they keep working when looking up names fails.</p>
       <div id="astatus"></div>
       <form id="af">
-        ${opt('Popular websites', 'Also ones nobody at home has opened yet. Which sites are popular comes from Google\'s Chrome statistics, downloaded from GitHub once a week. Sites for adults and gambling are left out.', `<select id="apop">${options(top('no'), a.popular)}</select>`)}
+        ${opt('Popular websites', 'Also ones nobody at home has opened yet. Which sites are popular comes from Google\'s Chrome statistics, downloaded from GitHub once a week. Sites for adults and gambling are left out.', amountHtml('apop', [...top(100, 1000, 5000, 50000), [a.all, 'all of them']], a.popular))}
+        <div id="acost"></div>
         ${opt('Popular where', '', `<select id="aland">${options([['auto', a.home === 'world' ? 'your country (time zone unknown: worldwide)' : `your country (${country(a.home)})`], ['world', 'worldwide'], ...lands], a.country)}</select>`)}
-        ${opt('What your devices ask most', a.logged ? 'Taken from the query log of the last 30 days, asked at least 3 times. Blocked names are left out.' : 'Needs names in the query log; they are hidden now (Settings, Privacy).', `<select id="atop">${options(top('no'), a.top)}</select>`)}
+        ${opt('What your devices ask most', a.logged ? 'Taken from the query log of the last 30 days, asked at least 3 times. Blocked names are left out.' : 'Needs names in the query log; they are hidden now (Settings, Privacy).', amountHtml('atop', top(100, 500, 1000, 5000), a.top))}
         <label class="f"><span>Your own names or web addresses</span><textarea id="atext" rows="6" spellcheck="false" placeholder="https://de.wikipedia.org/wiki/DNS&#10;heise.de&#10;github.com, umbrel.com">${esc(a.text)}</textarea><small>One per line, or separated by commas. From a web address only the name counts. For <code>heise.de</code>, <code>www.heise.de</code> comes along.</small></label>
-        ${opt('Go through all of them', 'Names in use are kept current in between, too.', `<select id="amin">${options([[15, 'every 15 minutes'], [60, 'every hour'], [360, 'every 6 hours'], [1440, 'once a day']], a.minutes)}</select>`)}
+        ${opt('Go through them', `Your own names, what your devices ask and the top ${fmt(a.front)} websites. Names in use are kept current in between, too.`, `<select id="amin">${options([[15, 'every 15 minutes'], [60, 'every hour'], [360, 'every 6 hours'], [1440, 'once a day']], a.minutes)}</select>`)}
         <div class="row spaced-s"><label class="btnlike small">Import a file …<input type="file" id="afile" accept=".txt,.csv,.list,.html,text/plain,text/csv"></label><span class="grow"></span><button class="primary" id="asave">${a.enabled ? 'Save and go through them now' : 'Turn on and go through them'}</button></div></form>
       <div id="anames"></div>
       <p class="small muted">Order: your entries and DNS lists first, then blocking, then this list. So it never brings back a blocked name.</p>`;
     drawStatus(); drawNames();
+    amountWire('apop', a.all, autoCost); amountWire('atop', 10000); autoCost();
     // the button and the switch always take what is in the form, saved or not
     const put = async (enabled) => {
-      const r = await save('PUT', 'auto', { enabled, text: $('#atext').value, popular: Number($('#apop').value), country: $('#aland').value, top: Number($('#atop').value), minutes: Number($('#amin').value) }, enabled ? 'Saved. Going through the names now.' : 'The automatic list is off.');
+      const r = await save('PUT', 'auto', { enabled, text: $('#atext').value, popular: Math.min(a.all, amount('apop')), country: $('#aland').value, top: Math.min(10000, amount('atop')), minutes: Number($('#amin').value) }, enabled ? 'Saved. Going through the names now.' : 'The automatic list is off.');
       if (r.names && r.names.skipped) toast(`${plural(r.names.skipped, 'line')} without a usable name.`, true);
       auto = null; await drawAuto();
     };

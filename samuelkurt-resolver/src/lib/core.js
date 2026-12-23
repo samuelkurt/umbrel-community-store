@@ -77,19 +77,14 @@ class Core {
     this.clients.clear();
   }
 
-  // The automatic list. names: { name: { a, aaaa, cnames, at } } or null. Up to maxAge an entry is used straight away;
-  // after that (nobody refreshes it any more) only when a real lookup fails.
-  setAuto(names, maxAge = 0) {
-    const old = this.auto;
-    this.auto = names ? new Map(Object.entries(names)) : null;
-    if (old && names) for (const [n, e] of this.auto) { const o = old.get(n); if (o && o.at > e.at) this.auto.set(n, o); } // renewed meanwhile
-    this.autoAge = maxAge;
-  }
+  // The automatic list. list: get(name) -> { a, aaaa, cnames, ttl, at }, set, delete, has; or null. Up to maxAge an entry
+  // is used straight away; after that a real lookup goes first, and the entry helps out when it fails.
+  setAuto(list, maxAge = 0) { this.auto = list; this.autoAge = maxAge; }
   // Big sites move their addresses within minutes. Whoever asks gets the stored answer at once, and it is looked up again
   // in the background, so the next answer is current.
   renewAuto(name) {
     const e = this.auto.get(name);
-    if (!this.renew || this.renewing.has(name) || this.renewing.size >= 50 || Date.now() - e.at < 1000 * Math.min(3600, Math.max(60, e.ttl || 300))) return;
+    if (!e || !this.renew || this.renewing.has(name) || this.renewing.size >= 50 || Date.now() - e.at < 1000 * Math.min(3600, Math.max(60, e.ttl || 300))) return;
     this.renewing.add(name);
     this.renew(name).then((n) => { if (this.auto && this.auto.has(name)) { if (n) this.auto.set(name, n); else this.auto.delete(name); } }, () => { /* the stored answer stays */ }).finally(() => this.renewing.delete(name));
   }
@@ -233,6 +228,7 @@ class Core {
     else {
       try { r = await this.lookup(q, st.profile); } catch (e) { if (!kept) throw e; r = keep('stale'); }
       if (kept && r.status === 'failed' && r.dnssec !== 2) r = keep('stale'); // forged answers stay refused
+      else if (kept && r.info) this.renewAuto(name); // someone uses it: current from now on
     }
     if (r.info && !allowed && active && this.settings.blocking.cname) {
       for (const target of r.info.cnames) {

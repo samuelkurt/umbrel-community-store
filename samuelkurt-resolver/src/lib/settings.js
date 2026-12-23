@@ -144,7 +144,7 @@ function normalise(input, { strict = false } = {}) {
     return { id: l.id, name: text(l.name, 80), enabled: bool(l.enabled, true), count: int(l.count, 0, 1e9, 0), skipped: int(l.skipped, 0, 1e9, 0), updatedAt: text(l.updatedAt) || null };
   });
   const AU = obj(s.auto);
-  out.auto = { enabled: bool(AU.enabled, false), popular: oneOf(Number(AU.popular ?? d.auto.popular), [0, 100, 500, 1000, 5000], d.auto.popular), country: oneOf(AU.country, ['auto', 'world', ...COUNTRIES], 'auto'), top: oneOf(Number(AU.top), [0, 100, 500, 1000, 5000], d.auto.top), minutes: oneOf(Number(AU.minutes), [15, 60, 360, 1440], d.auto.minutes) };
+  out.auto = { enabled: bool(AU.enabled, false), popular: int(AU.popular, 0, 1000000, d.auto.popular), country: oneOf(AU.country, ['auto', 'world', ...COUNTRIES], 'auto'), top: int(AU.top, 0, 10000, d.auto.top), minutes: oneOf(Number(AU.minutes), [15, 60, 360, 1440], d.auto.minutes) };
   out.forwardZones = each(s.forwardZones, (z) => {
     const domain = z.domain ? normDomain(String(z.domain), { allowSingleLabel: true }) : null;
     const cidr = z.network ? normCidr(String(z.network)) : null;

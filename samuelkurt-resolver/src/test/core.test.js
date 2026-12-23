@@ -146,7 +146,7 @@ test('automatic list: quick answers, but never past blocking, safe search or a r
   const names = { 'site.org': e(['10.0.0.1']), 'ads.com': e(['10.0.0.2']), 'cloaked.org': e(['10.0.0.3'], { cnames: ['x.ads.com'] }), 'www.google.com': e(['10.0.0.4']), 'old.org': e(['10.0.0.5'], { at: now - 1e9 }), 'forged.org': e(['10.0.0.6'], { at: now - 1e9 }) };
   const zone = { 'site.org A': ['1.1.1.1'], 'site.org AAAA': ['2001:db8::1'], 'old.org A': ['1.1.1.5'], 'forcesafesearch.google.com A': ['216.239.38.120'], 'forged.org A': 'FORGED' };
   const w = await make({ rules: [{ kind: 'deny', type: 'wildcard', value: 'ads.com', groups: [0] }], records: [{ type: 'CNAME', name: 'my.home.arpa', value: 'site.org' }], groups: [{ ...defaults().groups[0], safeSearch: true }] }, zone);
-  w.core.setAuto(names, 3600e3);
+  w.core.setAuto(new Map(Object.entries(names)), 3600e3);
   const a = await w.ask('site.org');
   assert.deepEqual([a.text, a.status, a.row.via, w.asked.length], ['10.0.0.1', 'local', 'Automatic list', 0]);
   assert.equal((await w.ask('site.org', 'AAAA')).text, '2001:db8::1', 'what the list does not know is looked up');
@@ -167,18 +167,21 @@ test('automatic list: what is in use renews itself in the background', async () 
   const at = Date.now() - 120e3; const e = (a, ttl) => ({ a: [a], aaaa: [], cnames: [], ttl, at });
   const w = await make({}, {}); const renewed = []; let next = async () => ({ ...e('2.2.2.2', 30), at: Date.now() });
   w.core.renew = (n) => { renewed.push(n); return next(n); };
-  const load = () => w.core.setAuto({ 'moves.org': e('1.1.1.1', 30), 'stays.org': e('1.1.1.3', 3600) }, 3600e3);
+  const load = (age = 3600e3) => w.core.setAuto(new Map(Object.entries({ 'moves.org': e('1.1.1.1', 30), 'stays.org': e('1.1.1.3', 3600) })), age);
   const settle = () => new Promise((r) => setTimeout(r, 5));
   load();
   assert.equal((await w.ask('moves.org')).text, '1.1.1.1', 'answers at once'); await w.ask('stays.org'); await settle();
   assert.deepEqual([renewed, (await w.ask('moves.org')).text], [['moves.org'], '2.2.2.2']);
-  load(); await settle();
-  assert.equal((await w.ask('moves.org')).text, '2.2.2.2', 'an older file does not undo that');
-  w.core.setAuto(null); load(); next = async () => { throw new Error('down'); };
+  load(); next = async () => { throw new Error('down'); };
   await w.ask('moves.org'); await settle();
   assert.equal((await w.ask('moves.org')).text, '1.1.1.1', 'the lookup fails: the stored answer stays'); await settle();
   next = async () => null; await w.ask('moves.org'); await settle();
   assert.ok(!w.core.auto.has('moves.org'), 'the name is gone');
+  // looked up a month ago: the real lookup goes first, and from then on the list is current
+  const z = await make({}, { 'stays.org A': ['3.3.3.3'] }); z.core.renew = async () => ({ a: ['3.3.3.3'], aaaa: [], cnames: [], ttl: 60, at: Date.now() });
+  z.core.setAuto(new Map([['stays.org', e('1.1.1.3', 60)]]), 1000);
+  assert.deepEqual([(await z.ask('stays.org')).text, z.asked.length], ['3.3.3.3', 1]); await settle();
+  assert.deepEqual([(await z.ask('stays.org')).status, z.asked.length], ['local', 1]);
 });
 
 test('forged answers are refused, never replaced by a fallback; failures use the last known answer', async () => {
